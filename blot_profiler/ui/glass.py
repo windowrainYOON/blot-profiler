@@ -143,6 +143,49 @@ def _apply_row(window, nsw):
         window.setContentsMargins(m.left(), max(0, row - BOX_GAP), m.right(), m.bottom())
 
 
+class _TopRowDrag:
+    """1.5.8: the Qt view covers the title-bar row (full-size content), so macOS never sees a
+    press on its empty part: move the window ourselves (startSystemMove) and zoom it on a
+    double click (NSWindow performZoom:, like a title bar). Only presses that no control took
+    reach here: the window itself (main window: the margin above the sidebar) or a TopBar."""
+
+    def __init__(self, window, nsw):
+        from PySide6.QtCore import QObject  # noqa: PLC0415
+
+        class F(QObject):
+            def eventFilter(_self, obj, ev):  # noqa: N805
+                return self._filter(obj, ev)
+
+        self.window, self.nsw, self.f = window, nsw, F(window)
+
+    def install(self, *objs):
+        for o in objs:
+            o.installEventFilter(self.f)
+
+    def _filter(self, obj, ev):
+        from PySide6.QtCore import QEvent  # noqa: PLC0415
+
+        t = ev.type()
+        if t not in (QEvent.Type.MouseButtonPress, QEvent.Type.MouseButtonDblClick):
+            return False
+        if ev.button() != Qt.MouseButton.LeftButton:
+            return False
+        row = int(self.window.property("hig_titlebar_h") or TOOLBAR_ROW_H)
+        y = obj.mapTo(self.window, ev.position().toPoint()).y() if obj is not self.window else ev.position().y()
+        if y >= row:
+            return False
+        try:
+            if t == QEvent.Type.MouseButtonDblClick:
+                self.nsw.performZoom_(None)
+            else:
+                h = self.window.windowHandle()
+                if h is not None:
+                    h.startSystemMove()
+        except Exception:
+            return False
+        return True
+
+
 def unify_titlebar(window) -> bool:
     """1.5.5 (RegionLayout 「신호등 위치」): the title bar is the window's one top row of 52.
     Content runs under a transparent title bar with no line and no title; an empty unified
@@ -183,6 +226,9 @@ def unify_titlebar(window) -> bool:
         if attr is not None:
             window.setAttribute(attr, False)
         _apply_row(window, nsw)
+        drag = _TopRowDrag(window, nsw)
+        drag.install(window, *([window.topbar] if getattr(window, "topbar", None) is not None else []))
+        window._hig_top_drag = drag  # keep the filter alive
         # the lights settle after the toolbar is laid out: measure once more
         QTimer.singleShot(0, lambda: (_hide_toolbar_backgrounds(nsw), _apply_row(window, nsw)))
         return True
