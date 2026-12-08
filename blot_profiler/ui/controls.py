@@ -197,11 +197,24 @@ class SideList(QtWidgets.QListWidget):
                            "QListWidget::item { min-height: 28px; padding: 2px 8px; border-radius: 10px; }"
                            f"QListWidget::item:selected {{ background: {accent}; color: white; }}")
 
+    press_mods = Qt.NoModifier  # 1.5.6: keys held at the last click (⌘/Ctrl/Shift = picking several rows)
+
+    def mousePressEvent(self, e):
+        self.press_mods = e.modifiers()
+        try:
+            super().mousePressEvent(e)
+        finally:
+            self.press_mods = Qt.NoModifier
+
     def set_rows(self, rows: List[Tuple[str, str]], current: int = -1):
         self.blockSignals(True)
         sync_items(self, [(f"{text}    {note}" if note else text, text) for text, note in rows])
         if 0 <= current < self.count():
-            self.setCurrentRow(current)
+            if len(self.selectedItems()) > 1 and self.item(current).isSelected():
+                # 1.5.6: several rows picked (⌘/Ctrl/Shift-click): keep them, only move the current row
+                self.setCurrentRow(current, QtCore.QItemSelectionModel.NoUpdate)
+            else:
+                self.setCurrentRow(current, QtCore.QItemSelectionModel.ClearAndSelect)
         self.blockSignals(False)
         self.setFixedHeight(max(28, self.sizeHintForRow(0) * self.count() + 6) if self.count() else 28)
 
