@@ -401,3 +401,50 @@ def inspector(tabs: ChipTabs) -> QWidget:
     lay.addWidget(tabs.chips)
     lay.addWidget(tabs, 1)
     return pane
+
+
+class TopBar(QWidget):
+    """1.5.5: the window's one top row (RegionLayout 「신호등 위치」): on macOS it is the
+    title-bar row itself (height 52 with the Tahoe traffic lights 14/23 at y 26), its
+    content starts after the lights; elsewhere an ordinary 44 row under the system title
+    bar.  [title] … [centre] … [trailing capsules], everything centred on the row."""
+
+    HEIGHT = 44  # without the macOS title bar (Windows, tests)
+    PAD = 10  # window edge ↔ first / last item (region-box-gap)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        from PySide6.QtWidgets import QHBoxLayout, QLabel  # noqa: PLC0415
+
+        self.setObjectName('hig_topbar')
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.setFixedHeight(self.HEIGHT)
+        self.lay = QHBoxLayout(self)
+        self.lay.setContentsMargins(self.PAD, 0, self.PAD, 0)
+        self.lay.setSpacing(6)  # gap-tight
+        self.title = QLabel()
+        self.title.setObjectName('hig_topbar_title')
+        self.lay.addWidget(self.title, 0, Qt.AlignmentFlag.AlignVCenter)
+        self.lay.addStretch(1)
+        self._centre_at = self.lay.count()
+        self.lay.addStretch(1)
+
+    def set_centre(self, w: QWidget):
+        self.lay.insertWidget(self._centre_at, w, 0, Qt.AlignmentFlag.AlignVCenter)
+
+    def add_trailing(self, w: QWidget):
+        self.lay.addWidget(w, 0, Qt.AlignmentFlag.AlignVCenter)
+
+    def set_titlebar(self, height: int, lights_end: int):
+        """Called by glass.unify_titlebar: this row is now the macOS title bar."""
+        self.setFixedHeight(height)
+        self.lay.setContentsMargins(lights_end + 14, 0, self.PAD, 0)
+
+
+def capsule_button(text: str) -> QToolButton:
+    """A filled capsule button for the top row (내보내기, 측정 다시 하기)."""
+    b = QToolButton()
+    b.setObjectName('hig_capsule_btn')
+    b.setText(text)
+    b.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
+    return b

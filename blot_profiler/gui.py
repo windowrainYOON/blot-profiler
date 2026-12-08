@@ -4339,6 +4339,7 @@ class MainWindow(QtWidgets.QMainWindow):
         from .ui.hig_widgets import PaneSplitter
 
         root = PaneSplitter()  # sidebar on the base | graph + table box | editor box
+        root.setContentsMargins(0, 0, theme.BOX_GAP, theme.BOX_GAP)  # 1.5.5: right under the window's top row
         root.setChildrenCollapsible(False)
         root.addWidget(side_scroll)
         root.addWidget(canvas)
