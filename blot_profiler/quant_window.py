@@ -24,25 +24,19 @@ class QuantWindow(QtWidgets.QMainWindow):
         self.main = main
         self.setWindowTitle(_t("정량·그래프"))
         self.resize(1440, 900)
-        tb = QtWidgets.QToolBar(_t("정량"))
-        tb.setMovable(False)
-        self.addToolBar(Qt.TopToolBarArea, tb)
-        self.setUnifiedTitleAndToolBarOnMac(True)
-        self.sub = QtWidgets.QLabel()
-        theme.hint(self.sub)
-        tb.addWidget(self.sub)
-        sp = QtWidgets.QWidget()
-        sp.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Preferred)
-        tb.addWidget(sp)
+        # 1.5.5: one top row (on macOS the title bar itself, beside the traffic lights)
+        from .ui.hig_widgets import TopBar, capsule_button
+
+        self.topbar = TopBar()
+        self.sub = self.topbar.title
         self.seg = controls.Segmented(self.PAGES)
         self.seg.changed.connect(self._show)
-        tb.addWidget(self.seg)
-        sp = QtWidgets.QWidget()
-        sp.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Preferred)
-        tb.addWidget(sp)
-        tb.addAction(_t("측정 다시 하기"), self.remeasure).setToolTip(_t("열린 모든 이미지의 박스를 다시 측정합니다"))
-        self.export_btn = QtWidgets.QToolButton()
-        self.export_btn.setText(_t("내보내기"))
+        self.topbar.set_centre(self.seg)
+        rb = capsule_button(_t("측정 다시 하기"))
+        rb.setToolTip(_t("열린 모든 이미지의 박스를 다시 측정합니다"))
+        rb.clicked.connect(self.remeasure)
+        self.topbar.add_trailing(rb)
+        self.export_btn = capsule_button(_t("내보내기"))
         self.export_btn.setPopupMode(QtWidgets.QToolButton.InstantPopup)
         m = QtWidgets.QMenu(self.export_btn)
         m.addAction(_t("이 그래프의 데이터 (CSV)…"), main.export_graph_csv)
@@ -54,7 +48,7 @@ class QuantWindow(QtWidgets.QMainWindow):
         act = m.addAction(_t("여러 개 골라서 내보내기…"), main.open_export_dialog)
         act.setShortcut("Ctrl+E")
         self.export_btn.setMenu(m)
-        tb.addWidget(self.export_btn)
+        self.topbar.add_trailing(self.export_btn)
 
         self.stack = QtWidgets.QStackedWidget()
         self.stack.setObjectName("hig_floor")  # the window floor around the boxes (no black/white strips)
@@ -66,7 +60,13 @@ class QuantWindow(QtWidgets.QMainWindow):
         }
         for key, _ in self.PAGES:
             self.stack.addWidget(self.pages[key])
-        self.setCentralWidget(self.stack)
+        central = QtWidgets.QWidget()
+        cl = QtWidgets.QVBoxLayout(central)
+        cl.setContentsMargins(0, 0, 0, 0)
+        cl.setSpacing(0)
+        cl.addWidget(self.topbar)
+        cl.addWidget(self.stack, 1)
+        self.setCentralWidget(central)
         self._zoom = 1.0
         # mockup: the chip sits at the top right of the canvas, on the title row (never over the plot)
         self.chip = controls.ZoomChip(None, lambda: self.zoom(0.8), lambda: self.zoom(1.25),
@@ -78,6 +78,10 @@ class QuantWindow(QtWidgets.QMainWindow):
         main.plot.canvas.mpl_connect("motion_notify_event", self._motion)
         main.plot.canvas.mpl_connect("button_release_event", self._release)
         self._drag = None
+
+    def set_titlebar(self, height, lights_end):
+        """glass.unify_titlebar (macOS): the top row is the title bar, after the lights."""
+        self.topbar.set_titlebar(height, lights_end)
 
     @staticmethod
     def _boxed(page):

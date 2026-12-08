@@ -4423,31 +4423,21 @@ class FigureWindow(QtWidgets.QMainWindow):
         self.setProperty("hig_titlebar", True)
         self.setProperty("hig_glass", glass.prepare(self))
         from .ui import controls
+        from .ui import theme as _theme
 
         self.main = main
         self.editor = editor
         self.setWindowTitle("Figure")
         self.resize(1440, 900)
-        tb = QtWidgets.QToolBar("Figure")
-        tb.setMovable(False)
-        self.addToolBar(Qt.TopToolBarArea, tb)
-        self.setUnifiedTitleAndToolBarOnMac(True)
-        self.sub = QtWidgets.QLabel()
-        from .ui import theme as _theme
+        # 1.5.5: one top row (on macOS the title bar itself, beside the traffic lights)
+        from .ui.hig_widgets import TopBar, capsule_button
 
-        _theme.hint(self.sub)
-        tb.addWidget(self.sub)
-        sp = QtWidgets.QWidget()
-        sp.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Preferred)
-        tb.addWidget(sp)
+        self.topbar = TopBar()
+        self.sub = self.topbar.title
         self.layout_seg = controls.Segmented([("rows", _t("레인별 자르기")), ("full", "Full blot")])
         self.layout_seg.changed.connect(self.set_layout)
-        tb.addWidget(self.layout_seg)
-        sp = QtWidgets.QWidget()
-        sp.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Preferred)
-        tb.addWidget(sp)
-        b = QtWidgets.QToolButton()
-        b.setText(_t("내보내기"))
+        self.topbar.set_centre(self.layout_seg)
+        b = capsule_button(_t("내보내기"))
         b.setPopupMode(QtWidgets.QToolButton.InstantPopup)
         m = QtWidgets.QMenu(b)
         im = m.addMenu(_t("Figure 이미지"))
@@ -4457,10 +4447,23 @@ class FigureWindow(QtWidgets.QMainWindow):
         m.addSeparator()
         m.addAction(_t("여러 개 골라서 내보내기…"), main.open_export_dialog).setShortcut("Ctrl+E")
         b.setMenu(m)
-        tb.addWidget(b)
+        self.export_btn = b
+        self.topbar.add_trailing(b)
         editor.setObjectName("hig_floor")  # the window's base around the preview and properties boxes
         editor.setAttribute(Qt.WA_StyledBackground, True)
-        self.setCentralWidget(editor)
+        g = _theme.BOX_GAP
+        editor.split.setContentsMargins(0, 0, g, g)  # the top row above is the gap: boxes start right under it
+        central = QtWidgets.QWidget()
+        cl = QtWidgets.QVBoxLayout(central)
+        cl.setContentsMargins(0, 0, 0, 0)
+        cl.setSpacing(0)
+        cl.addWidget(self.topbar)
+        cl.addWidget(editor, 1)
+        self.setCentralWidget(central)
+
+    def set_titlebar(self, height, lights_end):
+        """glass.unify_titlebar (macOS): the top row is the title bar, after the lights."""
+        self.topbar.set_titlebar(height, lights_end)
 
     def set_layout(self, kind):
         self.editor.w_layout.setCurrentIndex(max(0, self.editor.w_layout.findData(kind)))
