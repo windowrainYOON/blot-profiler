@@ -1606,6 +1606,16 @@ class RegionCanvas(QtWidgets.QWidget):
         qp.setBrush(Qt.NoBrush)
 
 
+def rot_rect(r, W: float, H: float, k: int) -> list:
+    """Rectangle ``[x0, y0, x1, y1]`` of a W×H image after ``np.rot90(img, k)`` (k quarter turns
+    counter-clockwise), in the turned image's pixels."""
+    x0, y0, x1, y1 = r
+    for _ in range(int(k) % 4):
+        x0, y0, x1, y1 = y0, W - x1, y1, W - x0
+        W, H = H, W
+    return [x0, y0, x1, y1]
+
+
 class MarkerStepDialog(QtWidgets.QDialog):
     """Step 2 after opening a blot: explain and add the matching marker (ladder) image."""
 
@@ -1631,6 +1641,25 @@ class MarkerStepDialog(QtWidgets.QDialog):
         steps.setWordWrap(True)
         steps.setStyleSheet(f"color: {_tok('label-secondary')};")
         lay.addWidget(steps)
+        # 1.5.6: turn the blot (and its marker) in quarter turns before drawing regions
+        self.rot = int((initial or {}).get("rot90", 0)) % 4
+        hb = QtWidgets.QHBoxLayout()
+        lab = QtWidgets.QLabel(_t("블롯 방향"))
+        lab.setStyleSheet("font-weight: bold;")
+        hb.addWidget(lab)
+        self.rot_btns = []
+        for text, tip, k in (("⟲ 90°", _t("반시계 방향 90° 회전"), 1), ("⟳ 90°", _t("시계 방향 90° 회전"), 3),
+                             ("180°", _t("180° 회전"), 2)):
+            b = QtWidgets.QPushButton(text)
+            b.setToolTip(tip)
+            b.clicked.connect(lambda _=None, k=k: self.rotate(k))
+            hb.addWidget(b)
+            self.rot_btns.append(b)
+        self.rot_info = QtWidgets.QLabel()
+        self.rot_info.setWordWrap(True)
+        theme.hint(self.rot_info)
+        hb.addWidget(self.rot_info, 1)
+        lay.addLayout(hb)
         info = QtWidgets.QLabel(
             _t("마커: 블롯과 <b>같은 막을 같은 자리에서 찍은 사진</b>(white-light / marker 채널, 보통 '…Marker…' 파일). 크기가 달라도 가로세로 비율이 비슷하면 블롯 크기에 맞춥니다. 마커는 Figure의 ladder 띠와 kDa 눈금에만 쓰이고 정량에는 쓰이지 않습니다."))
         info.setWordWrap(True)
@@ -1674,6 +1703,7 @@ class MarkerStepDialog(QtWidgets.QDialog):
         lay.addWidget(self.orient_box)
         self.marker_tf = {"rot90": 0, "flip": False}
         self._marker_raw = None
+        self._cands = []
         self.add_btn = QtWidgets.QPushButton(_t("마커 이미지 추가하기…"))
         self.add_btn.setStyleSheet("font-size: 15px; font-weight: bold; padding: 10px;")
         self.add_btn.clicked.connect(self.choose)
@@ -1690,7 +1720,9 @@ class MarkerStepDialog(QtWidgets.QDialog):
         bb.addWidget(self.ok)
         lay.addLayout(bb)
         base = doc.raw_orig if doc.raw_orig is not None else doc.raw
-        self.blot_thumb.set_array(1.0 - figure._stretch(core.to_signal(base, None), 0.5, 99.8, 0.6))
+        self._blot_disp = 1.0 - figure._stretch(core.to_signal(base, None), 0.5, 99.8, 0.6)
+        self.blot_thumb.set_array(self._turned(self._blot_disp))
+        self._show_rot()
         if candidate:
             self.set_path(candidate, found=not initial)
         else:
@@ -1700,11 +1732,11 @@ class MarkerStepDialog(QtWidgets.QDialog):
             if candidate and getattr(self, "_marker_raw", None) is not None:
                 self.choose_orientation({"rot90": int(mtf.get("rot90", 0)) % 4, "flip": bool(mtf.get("flip", False))})
             if initial.get("blot"):
-                self.blot_thumb.regions = [list(map(float, initial["blot"]))]
+                self.blot_thumb.regions = [self._to_view(self.blot_thumb, initial["blot"])]
                 self.blot_thumb.sel = 0
             if initial.get("marker") and candidate:
                 self.same_spot.setChecked(False)
-                self.marker_thumb.regions = [list(map(float, initial["marker"]))]
+                self.marker_thumb.regions = [self._to_view(self.marker_thumb, initial["marker"])]
         self.refresh_regions()
         self.resize(1080, 760)
 
@@ -1724,9 +1756,47 @@ class MarkerStepDialog(QtWidgets.QDialog):
                                  _t("블롯 영역 1개 → 그 부분만 엽니다") if n == 1 else _t("영역 없음 → 이미지 전체"))
         self.ok.setText(_t("블롯 {0}개로 열기").format(n) if n > 1 else _t("이 마커 사용") if self.path else _t("열기"))
         self.ok.setEnabled(bool(self.path) or n > 0)
-        self.regions = [{"blot": [int(round(v)) for v in r],
-                         "marker": ([int(round(v)) for v in m.regions[i]] if not same and i < len(m.regions) else None)}
+        self.regions = [{"blot": self._to_file(b, r),
+                         "marker": (self._to_file(m, m.regions[i]) if not same and i < len(m.regions) else None)}
                         for i, r in enumerate(b.regions)]
+
+    # ---- 1.5.6: quarter turns of the whole picture (blot + marker) in this window
+    def _turned(self, a):
+        return np.ascontiguousarray(np.rot90(a, self.rot)) if self.rot else a
+
+    def _to_view(self, canvas, r) -> list:
+        """A region in the file's pixels → in the turned picture shown on ``canvas``."""
+        W, H = canvas.img_size
+        if self.rot % 2:
+            W, H = H, W
+        return [float(v) for v in rot_rect(list(r), W, H, self.rot)]
+
+    def _to_file(self, canvas, r) -> list:
+        W, H = canvas.img_size
+        x0, y0, x1, y1 = rot_rect(list(r), W, H, (4 - self.rot) % 4)
+        return [int(round(min(x0, x1))), int(round(min(y0, y1))), int(round(max(x0, x1))), int(round(max(y0, y1)))]
+
+    def _show_rot(self):
+        what = {0: _t("원래 방향 (0°)"), 1: _t("반시계 방향 90° 돌림"), 2: _t("180° 돌림"), 3: _t("시계 방향 90° 돌림")}[self.rot]
+        self.rot_info.setText(_t("지금: {0} · 블롯과 마커를 함께 돌립니다. 영역은 돌린 그림 위에 그리세요").format(what))
+
+    def rotate(self, k: int):
+        """Turn the blot and marker previews (and the regions drawn on them) by ``k`` quarter turns."""
+        for c in (self.blot_thumb, self.marker_thumb):
+            W, H = c.img_size
+            c.regions = [rot_rect(r, W, H, k) for r in c.regions]
+        self.rot = (self.rot + k) % 4
+        self.blot_thumb.set_array(self._turned(self._blot_disp))
+        if self._marker_raw is not None:
+            self.marker_thumb.set_array(self._turned(core.orient(self._marker_display(self._marker_raw), self.marker_tf)))
+            if self._cands:
+                i = max(0, self.orient_group.checkedId())
+                self._fill_orientations(self._cands)
+                b = self.orient_group.button(i)
+                if b:
+                    b.setChecked(True)
+        self._show_rot()
+        self.refresh_regions()
 
     def accept_without_marker(self):
         self.path = None
@@ -1759,7 +1829,7 @@ class MarkerStepDialog(QtWidgets.QDialog):
             btn = QtWidgets.QToolButton()
             btn.setCheckable(True)
             btn.setToolButtonStyle(Qt.ToolButtonTextUnderIcon)
-            pm = QtGui.QPixmap.fromImage(to_qimage(core.orient(disp, c), 0.0, 1.0)).scaledToHeight(80, Qt.SmoothTransformation)
+            pm = QtGui.QPixmap.fromImage(to_qimage(self._turned(core.orient(disp, c)), 0.0, 1.0)).scaledToHeight(80, Qt.SmoothTransformation)
             btn.setIcon(QtGui.QIcon(pm))
             btn.setIconSize(pm.size())
             btn.setText(c["label"])
@@ -1773,7 +1843,7 @@ class MarkerStepDialog(QtWidgets.QDialog):
 
     def choose_orientation(self, c):
         self.marker_tf = {"rot90": c["rot90"], "flip": c["flip"]}
-        self.marker_thumb.set_array(core.orient(self._marker_display(self._marker_raw), self.marker_tf))
+        self.marker_thumb.set_array(self._turned(core.orient(self._marker_display(self._marker_raw), self.marker_tf)))
         self.refresh_regions()
 
     def set_path(self, p: str, found: bool = False):
@@ -1786,6 +1856,7 @@ class MarkerStepDialog(QtWidgets.QDialog):
         H, W = base.shape
         self._marker_raw = m
         cands = core.marker_orientations(m.shape, (H, W))
+        self._cands = cands
         name = os.path.basename(p)
         turned = ""
         if cands:
@@ -1795,7 +1866,7 @@ class MarkerStepDialog(QtWidgets.QDialog):
                 turned = _t("<br><span style='color:#1565c0'>⟳ 마커의 가로·세로가 블롯과 바뀌어 있어 '{0}'로 돌려 맞췄습니다. 아래 '마커 방향'에서 블롯과 같은 방향인지 확인하고, 아니면 다른 방향을 고르세요.</span>").format(cands[0]['label'])
             m = core.orient(m, self.marker_tf)
         else:
-            self.marker_thumb.set_array(self._marker_display(m))
+            self.marker_thumb.set_array(self._turned(self._marker_display(m)))
             self.orient_box.setVisible(False)
         mh, mw = m.shape
         if (mh, mw) == (H, W):
@@ -2299,9 +2370,15 @@ class ImageDoc:
         self.marker_tf = {"rot90": 0, "flip": False}  # how the marker photo is turned to match the blot
         self.raw_orig: Optional[np.ndarray] = None  # the file as loaded (before rotation/crop)
         self.marker_orig: Optional[np.ndarray] = None
+        self.alias: str = ""  # 1.5.6: the user's own name for the image (sidebar 이름 바꾸기), saved with the project
 
     @property
     def name(self) -> str:
+        """The alias if the user gave one, else the file name (with its blot region #n)."""
+        return self.alias or self.file_name
+
+    @property
+    def file_name(self) -> str:
         if not self.image_path:
             return _t("(빈 이미지)")
         tag = (self.transform or {}).get("region_tag") or ""
@@ -2643,6 +2720,13 @@ class MainWindow(QtWidgets.QMainWindow):
         self.img_list.currentRowChanged.connect(self._on_img_row)
         self.img_list.setContextMenuPolicy(Qt.CustomContextMenu)
         self.img_list.customContextMenuRequested.connect(self._img_menu)
+        # 1.5.6: ⌘/Ctrl- or Shift-click picks several images (closed together); double-click renames
+        self.img_list.setSelectionMode(QtWidgets.QAbstractItemView.ExtendedSelection)
+        self.img_list.itemDoubleClicked.connect(lambda it: self.rename_doc_inline(self.img_list.row(it)))
+        for key in (QtGui.QKeySequence.Delete, QtGui.QKeySequence(Qt.Key_Backspace)):
+            sc = QtGui.QShortcut(key, self.img_list)
+            sc.setContext(Qt.WidgetShortcut)
+            sc.activated.connect(self.close_selected_docs)
         lay.addWidget(self.img_list)
         lay.addWidget(controls.section(_t("단계")))
         self.step_list = controls.SideList()
@@ -2652,15 +2736,124 @@ class MainWindow(QtWidgets.QMainWindow):
         lay.addWidget(controls.hint(_t("저장·불러오기는 모두 위쪽 메뉴 막대의 파일 메뉴에 있습니다.")))
         return side
 
+    def selected_docs(self) -> List[int]:
+        """Images (indices) whose rows (image or its marker row) are selected in the sidebar."""
+        rows = getattr(self, "_img_rows", [])
+        ks = {rows[self.img_list.row(it)][0] for it in self.img_list.selectedItems() if 0 <= self.img_list.row(it) < len(rows)}
+        return sorted(ks)
+
     def _img_menu(self, pos):
         row = self.img_list.indexAt(pos).row()
         rows = getattr(self, "_img_rows", [])
         if not 0 <= row < len(rows):
             return
-        row = rows[row][0]
+        k = rows[row][0]
+        sel = self.selected_docs()
         m = QtWidgets.QMenu(self)
-        m.addAction(_t("이 이미지 닫기"), lambda: self.close_doc(row))
+        if len(sel) > 1 and k in sel:
+            m.addAction(_t("선택한 이미지 {0}개 닫기").format(len(sel)), lambda: self.close_docs(sel))
+            m.addSeparator()
+            m.addAction(_t("이름 바꾸기…")).setEnabled(False)
+        else:
+            m.addAction(_t("이름 바꾸기…"), lambda: self.rename_doc_inline(self._img_row_of_kind(k, "img")))
+            m.addSeparator()
+            m.addAction(_t("이 이미지 닫기"), lambda: self.close_doc(k))
         m.exec(self.img_list.mapToGlobal(pos))
+
+    def _img_row_of_kind(self, k: int, kind: str) -> int:
+        return next((r for r, (kk, kd) in enumerate(getattr(self, "_img_rows", [])) if kk == k and kd == kind), -1)
+
+    def rename_doc_inline(self, row: int):
+        """1.5.6: type a new name for the image right on its sidebar row (Enter = keep, Esc = cancel,
+        empty = back to the file name)."""
+        rows = getattr(self, "_img_rows", [])
+        if not 0 <= row < len(rows) or rows[row][1] != "img":
+            return
+        k = rows[row][0]
+        d = self.docs[k]
+        lst = self.img_list
+        it = lst.item(row)
+        old = getattr(self, "_rename_edit", None)
+        if old is not None:
+            old.deleteLater()
+        ed = QtWidgets.QLineEdit(lst.viewport())
+        ed.setText(d.name)
+        ed.setPlaceholderText(d.file_name)
+        ed.setToolTip(_t("Enter = 저장 · Esc = 취소 · 비우면 파일 이름({0})으로 돌아갑니다").format(d.file_name))
+        ed.setGeometry(lst.visualItemRect(it).adjusted(4, 2, -4, -2))
+        ed.setAutoFillBackground(True)
+        ed.setStyleSheet(f"QLineEdit {{ background: {_tok('background')}; color: {_tok('label')};"
+                         f" border: 2px solid {theme.color('blue').name()}; border-radius: 6px; padding: 0 6px; }}")
+        ed.selectAll()
+        self._rename_edit = ed
+        done = {"v": False}
+
+        def finish(save: bool):
+            if done["v"]:
+                return
+            done["v"] = True
+            if save and 0 <= k < len(self.docs) and self.docs[k] is d:
+                self.set_doc_alias(d, ed.text())
+            ed.hide()
+            ed.deleteLater()
+            if getattr(self, "_rename_edit", None) is ed:
+                self._rename_edit = None
+            lst.setFocus()
+
+        ed.editingFinished.connect(lambda: finish(True))
+        QtGui.QShortcut(QtGui.QKeySequence(Qt.Key_Escape), ed, context=Qt.WidgetShortcut).activated.connect(lambda: finish(False))
+        ed.show()
+        ed.setFocus()
+
+    def set_doc_alias(self, d: "ImageDoc", text: str):
+        text = (text or "").strip()
+        alias = "" if text == d.file_name else text
+        if alias == d.alias:
+            return
+        d.alias = alias
+        self.refresh_doc_tabs()
+        self.update_title()
+        if d is self.doc and d.raw is not None:
+            self.file_label.setText(self._file_label_text(d))
+        self._figure_changed(d)
+        self.statusBar().showMessage(_t("이미지 이름을 '{0}'(으)로 바꿨습니다").format(d.name) if alias else
+                                     _t("이미지 이름을 파일 이름으로 되돌렸습니다"))
+
+    def _file_label_text(self, d: "ImageDoc") -> str:
+        head = f"{d.alias}  —  {os.path.basename(d.image_path)}" if d.alias else os.path.basename(d.image_path)
+        return f"{head}  ({d.raw.shape[1]}×{d.raw.shape[0]}, max {d.raw.max():.0f})"
+
+    def close_selected_docs(self):
+        ks = self.selected_docs()
+        if ks:
+            self.close_docs(ks)
+
+    def close_docs(self, ks):
+        """1.5.6: close several images at once; asks once, listing those that have boxes."""
+        ks = sorted({k for k in ks if 0 <= k < len(self.docs)})
+        if not ks:
+            return
+        if len(ks) == 1:
+            self.close_doc(ks[0])
+            return
+        boxed = [k for k in ks if self.docs[k].raw is not None and self.docs[k].analysis.bands]
+        if boxed:
+            box = QtWidgets.QMessageBox(QtWidgets.QMessageBox.Question, _t("이미지 닫기"),
+                                        _t("이미지 {0}개를 닫을까요?").format(len(ks)),
+                                        QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.Cancel, self)
+            lines = "\n".join(_t("• {0} · {1} — 박스 {2}개").format(self.doc_key(k), self.docs[k].name, len(self.docs[k].analysis.bands))
+                              for k in boxed)
+            box.setInformativeText(lines + "\n\n" + _t("저장하지 않은 박스는 사라집니다."))
+            box.button(QtWidgets.QMessageBox.Yes).setText(_t("{0}개 닫기").format(len(ks)))
+            box.button(QtWidgets.QMessageBox.Cancel).setText(_t("취소"))
+            box.setDefaultButton(QtWidgets.QMessageBox.Cancel)
+            if box.exec() != QtWidgets.QMessageBox.Yes:
+                return
+        for k in reversed(ks):
+            self.close_doc(k, ask=False, refresh=False)
+        self.refresh_doc_tabs()
+        self.switch_doc(self.cur)
+        self.statusBar().showMessage(_t("이미지 {0}개를 닫았습니다").format(len(ks)))
 
     STEP_MARKER, STEP_DETECT, STEP_LANES = 0, 1, 2  # 1.5.2: 마커 정의 is the first step
 
@@ -3722,12 +3915,13 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def refresh_doc_tabs(self):
         """The image list of the sidebar (I1, I2 … with their project)."""
-        rows, self._img_rows = [], []
+        rows, self._img_rows, tips = [], [], []
         for k, d in enumerate(self.docs):
             if d.raw is None:
                 continue
             rows.append((f"{self.doc_key(k)} · {d.name}", d.project if d.project and self._n_projects() > 1 else ""))
             self._img_rows.append((k, "img"))
+            tips.append(_t("파일: {0}").format(d.file_name) + _t("\n더블클릭 또는 우클릭 → 이름 바꾸기"))
             # 1.5.2: each image's marker under it (photo name, or its marker lane) with how far it is
             mp = (d.figure or {}).get("marker_path") if d.marker is not None and not self.marker_in_blot(d) else None
             k_ = (d.figure or {}).get("kda", [])
@@ -3736,7 +3930,11 @@ class MainWindow(QtWidgets.QMainWindow):
             note = "" if not k_ else ("✓" if n_ == len(k_) else f"{n_}/{len(k_)}")
             rows.append(("    └ " + what, note))
             self._img_rows.append((k, "marker"))
+            tips.append("")
         self.img_list.set_rows(rows or [(_t("(이미지 없음)"), "")], self._img_row_of(self.cur))
+        for r, tip in enumerate(tips):
+            if self.img_list.item(r) is not None:
+                self.img_list.item(r).setToolTip(tip)
 
     def _img_row_of(self, k: int) -> int:
         want = "marker" if getattr(self, "step", 0) == self.STEP_MARKER else "img"
@@ -3750,6 +3948,9 @@ class MainWindow(QtWidgets.QMainWindow):
         rows = getattr(self, "_img_rows", [])
         if not 0 <= row < len(rows):
             return
+        mods = self.img_list.press_mods
+        if mods & (Qt.ControlModifier | Qt.ShiftModifier | Qt.MetaModifier):
+            return  # 1.5.6: picking several images to close; the canvas stays on the image shown
         k, kind = rows[row]
         if k != self.cur:
             self.switch_doc(k)
@@ -3775,7 +3976,7 @@ class MainWindow(QtWidgets.QMainWindow):
             w.blockSignals(False)
         self.on_bg_changed(recompute=False)
         if d.raw is not None:
-            self.file_label.setText(f"{os.path.basename(d.image_path)}  ({d.raw.shape[1]}×{d.raw.shape[0]}, max {d.raw.max():.0f})")
+            self.file_label.setText(self._file_label_text(d))
             self.update_title()
             self.refresh_marker_view()
             self.sync_orient_widgets()
@@ -3804,9 +4005,9 @@ class MainWindow(QtWidgets.QMainWindow):
         self.refresh_doc_tabs()
         return d
 
-    def close_doc(self, k: int):
+    def close_doc(self, k: int, ask: bool = True, refresh: bool = True):
         d = self.docs[k]
-        if d.raw is not None and d.analysis.bands:
+        if ask and d.raw is not None and d.analysis.bands:
             r = QtWidgets.QMessageBox.question(self, _t("이미지 닫기"), _t("'{0}' 이미지를 닫을까요? (저장하지 않은 박스는 사라집니다)").format(d.name))
             if r != QtWidgets.QMessageBox.Yes:
                 return
@@ -3816,8 +4017,9 @@ class MainWindow(QtWidgets.QMainWindow):
         if not self.docs:
             self.docs.append(ImageDoc())
         self.cur = min(self.cur if self.cur < k else max(0, self.cur - 1), len(self.docs) - 1)
-        self.refresh_doc_tabs()
-        self.switch_doc(self.cur)
+        if refresh:
+            self.refresh_doc_tabs()
+            self.switch_doc(self.cur)
 
     def showEvent(self, e):
         super().showEvent(e)
@@ -5340,7 +5542,7 @@ class MainWindow(QtWidgets.QMainWindow):
         if reopen:
             path = mpath0
             initial = {"blot": tf0.get("region"), "marker": (d.marker_tf or {}).get("region"),
-                       "marker_tf": d.marker_tf or {}}
+                       "marker_tf": d.marker_tf or {}, "rot90": int(tf0.get("rot90", 0)) % 4}
             dlg = MarkerStepDialog(self, d, path, initial=initial)
         else:
             path = self.find_marker_for(d.image_path, candidates)
@@ -5349,14 +5551,16 @@ class MainWindow(QtWidgets.QMainWindow):
             return
         regions = dlg.regions or [{"blot": None, "marker": None}]
         mpath = dlg.path
+        rot = dlg.rot  # 1.5.6: quarter turns chosen in the window
+        rot0 = int(tf0.get("rot90", 0)) % 4 if reopen else 0
         if reopen:
             same = (regions[0]["blot"] == tf0.get("region") and len(regions) == 1 and mpath == mpath0
-                    and regions[0].get("marker") == (d.marker_tf or {}).get("region"))
+                    and regions[0].get("marker") == (d.marker_tf or {}).get("region") and rot == rot0)
             if same:
                 return
-            if regions[0]["blot"] != tf0.get("region") and (d.analysis.bands or d.analysis.lane_lines or d.analysis.protein_lines):
+            if (regions[0]["blot"] != tf0.get("region") or rot != rot0) and (d.analysis.bands or d.analysis.lane_lines or d.analysis.protein_lines):
                 r = QtWidgets.QMessageBox.question(
-                    self, _t("영역 바꾸기"), _t("블롯 영역이 바뀌면 이 이미지의 레인 선 · 단백질 선 · 밴드 박스를 지우고 다시 그려야 합니다. 바꿀까요?"))
+                    self, _t("영역 바꾸기"), _t("블롯 영역이나 방향이 바뀌면 이 이미지의 레인 선 · 단백질 선 · 밴드 박스를 지우고 다시 그려야 합니다. 바꿀까요?"))
                 if r != QtWidgets.QMessageBox.Yes:
                     return
         docs = []
@@ -5370,12 +5574,12 @@ class MainWindow(QtWidgets.QMainWindow):
                 di.analysis, di.measurements, di.marker, di.marker_orig, di.figure = core.Analysis(), [], None, None, None
             docs.append(di)
             tag = f"#{i + 1}" if len(regions) > 1 else (tf0.get("region_tag", "") if reopen else "")
-            if reg["blot"] != (di.transform or {}).get("region") or i > 0:
+            if reg["blot"] != (di.transform or {}).get("region") or i > 0 or rot != int((di.transform or {}).get("rot90", 0)) % 4:
                 base_tf = dict(tf0) if (i == 0 and reopen) else core.default_transform()
-                if reg["blot"] != tf0.get("region"):
+                if reg["blot"] != tf0.get("region") or rot != rot0:
                     base_tf.update(crop=None)
                     di.analysis, di.measurements = core.Analysis(), []
-                tf = dict(base_tf, region=list(reg["blot"]) if reg["blot"] else None, region_tag=tag if reg["blot"] else "")
+                tf = dict(base_tf, rot90=rot, region=list(reg["blot"]) if reg["blot"] else None, region_tag=tag if reg["blot"] else "")
                 self.set_transform(di, tf, redetect=False)
             if mpath:
                 self.set_marker(di, mpath, quiet=True, marker_tf=dict(dlg.marker_tf, region=reg.get("marker")))
@@ -6814,6 +7018,8 @@ class MainWindow(QtWidgets.QMainWindow):
                 "mode": d.mode, "transform": d.transform, "marker_tf": d.marker_tf,
                 "analysis": d.analysis.to_dict(), "figure": d.figure,
             })
+            if d.alias:
+                images[-1]["alias"] = d.alias
             if self._n_projects() > 1:  # several projects combined: remember where each image came from
                 images[-1]["project"] = d.project
         return {
@@ -6866,7 +7072,7 @@ class MainWindow(QtWidgets.QMainWindow):
         if self.project_path:
             name = os.path.basename(self.project_path)
         elif self.doc.raw is not None:
-            name = os.path.basename(self.doc.image_path)
+            name = self.doc.name
         else:
             self.setWindowTitle("Blot Profiler")
             return
@@ -7126,6 +7332,7 @@ class MainWindow(QtWidgets.QMainWindow):
             doc.raw = core.apply_transform(doc.raw_orig, doc.transform)
             doc.mode = im.get("mode", core.MODE_WESTERN)
             doc.image_path = path
+            doc.alias = str(im.get("alias") or "")
             doc.ref_lane = im.get("reference_lane", 0)
             doc.basis = im.get("basis", LANES_BASIS) or LANES_BASIS
             doc.basis_ref = dict(im.get("basis_reference") or {})
