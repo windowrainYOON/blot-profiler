@@ -2065,3 +2065,48 @@ def marker_strip_lanes(a: "Analysis", x0: float, x1: float) -> List[int]:
         if x0 <= cx <= x1:
             out.append(lane)
     return out
+
+
+# --------------------------------------------------------------------------
+# 1.5.7: a figure from the drawn lines alone (no band detection)
+# --------------------------------------------------------------------------
+
+def figure_analysis(a: Analysis, shape) -> Analysis:
+    """What the Figure draws for ``a``: ``a`` itself once bands are found; before that, when blue
+    lane lines and red protein lines are drawn, a copy with one row per protein line and one box
+    where each lane line crosses it. These boxes only place the figure's crops and labels; nothing
+    is measured from them."""
+    if a.bands or not a.lane_lines or not a.protein_lines:
+        return a
+    import copy as _copy
+
+    H, W = int(shape[0]), int(shape[1])
+    b = _copy.copy(a)
+    b.lane_labels = list(a.lane_labels)
+    b.lane_roles = list(a.lane_roles)
+    pl = sorted(a.protein_lines, key=lambda p: (float(p["y0"]) + float(p["y1"])) / 2.0)
+    ys = [(float(p["y0"]) + float(p["y1"])) / 2.0 for p in pl]
+    lanes_ = sorted(a.lane_lines, key=lambda ln: float(np.mean([q[0] for q in ln])))
+    xs = [float(np.mean([q[0] for q in ln])) for ln in lanes_]
+    pitch = float(np.median(np.diff(xs))) if len(xs) > 1 else 0.06 * W
+    gaps = np.diff(ys) if len(ys) > 1 else [0.12 * H]
+    h = int(np.clip(0.5 * float(np.median(gaps)), 8, max(8.0, 0.08 * H)))
+    w = int(max(6, 0.7 * pitch))
+    used: List[str] = []
+    b.rows = []
+    for i, p in enumerate(pl):
+        name = unique_name(str(p.get("row") or f"P{i + 1}"), used)
+        used.append(name)
+        b.rows.append(Row(name=name, width=w, height=h, role=p.get("role", ROLE_TARGET)))
+    if b.rows and not any(r.role == ROLE_CONTROL for r in b.rows):
+        b.rows[-1].role = ROLE_CONTROL
+    b.bands = []
+    for ri, p in enumerate(pl):
+        x0, y0, x1, y1 = (float(p[k]) for k in ("x0", "y0", "x1", "y1"))
+        for li, ln in enumerate(lanes_):
+            x = float(poly_x(ln, ys[ri]))
+            y = y0 + (y1 - y0) * (x - x0) / (x1 - x0) if abs(x1 - x0) > 1e-6 else ys[ri]
+            b.bands.append(Band(row=ri, lane=li, cx=x, cy=float(y)))
+    b.lane_geom = []
+    b.ensure_lane_labels()
+    return b

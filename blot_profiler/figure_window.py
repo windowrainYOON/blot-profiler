@@ -1571,18 +1571,26 @@ class FigureEditor(QtWidgets.QWidget):
         self.blot_lay.setContentsMargins(0, 0, 0, 0)
         self.blot_lay.setSpacing(2)
         sl.addWidget(self.blot_box)
-        sl.addSpacing(6)
-        sl.addWidget(_ctl.section(_t("추가")))
-        self.add_list = _ctl.SideList()
+        # 1.5.7: 그림 안의 것 and 추가 live in their own box under the inspector (see below)
         self.ADD_ROWS = [("lanes", _t("이름 층 (위에 한 줄)")), ("groups", _t("그룹 막대")), ("gtier", _t("그룹 층 (빈 층)")), ("cond", _t("조건 글자")),
                          ("kda", _t("마커 kDa 눈금")), ("number", _t("정량 숫자 줄")), ("image", _t("이미지 (끌어다 놓기)"))]
-        self.add_list.set_rows([(t, "") for _, t in self.ADD_ROWS])
-        self.add_list.itemClicked.connect(lambda it: (self.add_from_list(self.ADD_ROWS[self.add_list.row(it)][0]),
-                                                      self.add_list.clearSelection()))
-        sl.addWidget(self.add_list)
-        sl.addSpacing(10)
-        self.obj_title = _ctl.section(_t("그림 안의 것"))
-        sl.addWidget(self.obj_title)
+        self.add_btn = QtWidgets.QToolButton()
+        self.add_btn.setText("+")
+        self.add_btn.setObjectName("figAddButton")
+        self.add_btn.setToolTip(_t("추가"))
+        self.add_btn.setStyleSheet("QToolButton#figAddButton { font-size: 17px; font-weight: 600; border: none; border-radius: 11px;"
+                                   " min-width: 22px; min-height: 22px; max-width: 22px; max-height: 22px; padding: 0 0 2px 0;"
+                                   " background: rgba(127,127,127,0.16); }"
+                                   " QToolButton#figAddButton:hover { background: rgba(127,127,127,0.28); }")
+        self.add_menu = QtWidgets.QMenu(self.add_btn)
+        t_ = self.add_menu.addAction(_t("추가"))
+        t_.setEnabled(False)
+        for key, text in self.ADD_ROWS:
+            self.add_menu.addAction(text, lambda key=key: self.add_from_list(key))
+        self.add_btn.clicked.connect(lambda: self.add_menu.exec(
+            self.add_btn.mapToGlobal(QtCore.QPoint(self.add_btn.width() - self.add_menu.sizeHint().width(), self.add_btn.height() + 2))))
+        self.obj_title = QtWidgets.QLabel(_t("그림 안의 것"))
+        self.obj_title.setStyleSheet("font-weight: 700;")
         self.obj_list = _ctl.SideList()
         self.obj_list.itemClicked.connect(lambda it: self.select_from_list(self.obj_list.row(it)))
         # drag a panel row to change the order of the panels (여러 블롯: 끌어서 순서)
@@ -1590,7 +1598,6 @@ class FigureEditor(QtWidgets.QWidget):
         self.obj_list.setDefaultDropAction(Qt.MoveAction)
         self.obj_list.model().rowsMoved.connect(lambda *_: QtCore.QTimer.singleShot(0, self._on_objects_moved))
         self._objects: List[tuple] = []
-        sl.addWidget(self.obj_list)
         sl.addStretch(1)
         sl.addWidget(_ctl.hint(_t("저장: 창 위 '내보내기' 또는 파일 › 내보내기… (⌘E)")))
         scroll = self._scrolled(side)
@@ -1600,19 +1607,21 @@ class FigureEditor(QtWidgets.QWidget):
         # the tables that list every tier, kDa mark and number row stay under 그림 전체
         whole = QtWidgets.QWidget()
         wl = QtWidgets.QVBoxLayout(whole)
-        wl.addWidget(self._build_layout())
-        wl.addWidget(self._build_panels())
+        # 1.5.7: 그림 전체 holds only what applies to every object; what belongs to one object is
+        # edited when that object is selected. The old cards are still built (they keep the settings
+        # in step) but live in a hidden holder.
+        self._unused = QtWidgets.QWidget(self)
+        self._unused.hide()
+        ul = QtWidgets.QVBoxLayout(self._unused)
+        ul.addWidget(self._build_layout())
+        ul.addWidget(self._build_panels())
         wl.addWidget(self._build_style())
         wl.addWidget(self._build_fonts())
-        tables = QtWidgets.QWidget()
-        tl = QtWidgets.QVBoxLayout(tables)
-        tl.setContentsMargins(0, 0, 0, 0)
-        tl.addWidget(self._build_tiers())
-        tl.addWidget(self._build_ladder())
-        tl.addWidget(self._build_numbers())
-        wl.addWidget(self.ladder_display)
+        ul.addWidget(self._build_tiers())
+        ul.addWidget(self._build_ladder())
+        ul.addWidget(self._build_numbers())
+        ul.addWidget(self.ladder_display)
         wl.addWidget(self._build_contrast())
-        wl.addWidget(_ctl.Collapsible(_t("표로 고치기 (층 · 마커 · 숫자 줄)"), tables))
         wl.addStretch(1)
 
         self.preview = PreviewLabel()
@@ -1713,7 +1722,7 @@ class FigureEditor(QtWidgets.QWidget):
 
         from .ui.hig_widgets import ChipTabs
 
-        self.props_tabs = ChipTabs()  # 선택한 대상 | 그림 전체 as chips (mockup)
+        self.props_tabs = ChipTabs()  # page 0: the selected object · page 1: 그림 전체 (1.5.7: no chips, follows the selection)
         self.props_tabs.addTab(self._build_props(), _t("선택한 대상"))
         self.props_tabs.addTab(self._scrolled(whole), _t("그림 전체"))
         for i in range(self.props_tabs.count()):
@@ -1724,7 +1733,8 @@ class FigureEditor(QtWidgets.QWidget):
         il = QtWidgets.QVBoxLayout(insp_body)
         il.setContentsMargins(0, 0, 0, 0)
         il.setSpacing(10)
-        il.addWidget(self.props_tabs.chips)
+        self.props_tabs.chips.hide()
+        self.props_tabs.setCurrentIndex(1)
         il.addWidget(self.props_tabs, 1)
         from .ui.hig_widgets import PaneSplitter
 
@@ -1737,7 +1747,29 @@ class FigureEditor(QtWidgets.QWidget):
             lay.addWidget(w)
             return box
 
-        insp = boxed(insp_body, "hig_inspector", (12, 12, 4, 10))
+        insp_box = boxed(insp_body, "hig_inspector", (12, 12, 4, 10))
+        # 1.5.7: 그림 안의 것 in its own box under the inspector, with [+] for new things
+        objs = QtWidgets.QWidget()
+        ol = QtWidgets.QVBoxLayout(objs)
+        ol.setContentsMargins(0, 0, 0, 0)
+        ol.setSpacing(4)
+        oh = QtWidgets.QHBoxLayout()
+        oh.addWidget(self.obj_title, 1)
+        oh.addWidget(self.add_btn)
+        ol.addLayout(oh)
+        self.obj_list.setMinimumHeight(120)
+        ol.addWidget(self.obj_list, 1)
+        self.obj_box = boxed(objs, "hig_inspector", (12, 10, 8, 10))
+        insp = QtWidgets.QSplitter(Qt.Vertical)  # the line between the two boxes can be dragged
+        insp.setObjectName("figInspectorColumn")
+        insp.setHandleWidth(10)
+        insp.setChildrenCollapsible(False)
+        insp.addWidget(insp_box)
+        insp.addWidget(self.obj_box)
+        insp.setStretchFactor(0, 3)
+        insp.setStretchFactor(1, 2)
+        insp.setSizes([560, 300])
+        insp.setStyleSheet("QSplitter#figInspectorColumn::handle { background: transparent; }")
         insp.setFixedWidth(_theme.FIGURE_INSPECTOR_W)  # 1.5.3: fitted to the widest page, then fixed
         split = PaneSplitter()  # sidebar on the window's floor | preview box | properties box
         split.addWidget(scroll)
@@ -1765,24 +1797,32 @@ class FigureEditor(QtWidgets.QWidget):
         self.foot_msg.setText(f"● {msg}" if msg else "")
         self.foot_msg.setToolTip(msg)
 
+    def fig_analysis(self, d=None):
+        """The analysis the Figure draws for image ``d`` (1.5.7: lines alone are enough)."""
+        d = d if d is not None else self.doc
+        if d is None or d.raw is None:
+            return d.analysis if d is not None else core.Analysis()
+        return core.figure_analysis(d.analysis, d.raw.shape)
+
     def set_doc(self, doc):
         """Show the figure of ``doc`` (the image of the main window)."""
         self.doc = doc
         self.dirty = False
-        if doc is None or doc.raw is None or not doc.analysis.bands:
+        if doc is None or doc.raw is None or not self.fig_analysis(doc).bands:
             self.stack.setCurrentIndex(0)
             return
         if doc.figure is None:
-            doc.figure = figure.apply_mode_defaults(figure.default_settings(), doc.analysis, doc.mode)
+            doc.figure = figure.apply_mode_defaults(figure.default_settings(), self.fig_analysis(doc), doc.mode)
         self.s = doc.figure
-        figure.sync_settings(self.s, doc.analysis, doc.raw.shape)
+        figure.sync_settings(self.s, self.fig_analysis(doc), doc.raw.shape)
         if self.s.get("marker_path") and os.path.exists(self.s["marker_path"]) and doc.marker is None:
             self._load_marker(self.s["marker_path"], quiet=True)
         self.stack.setCurrentIndex(1)
         self.load_from_settings()
         if getattr(self, "_props_doc", None) is not doc:
             self._props_doc = doc
-            self.preview.select({"kind": "blot"})  # the inspector starts with the blot's cards
+            self.preview.select(None)  # 1.5.7: the inspector starts with 그림 전체
+            self.on_object_selected(None)
 
     # ------------------------------------------------------------ building blocks
     @staticmethod
@@ -1874,11 +1914,11 @@ class FigureEditor(QtWidgets.QWidget):
         return g
 
     def _build_style(self):
-        g = self._group(_t("모양"))
+        g = self._group(_t("모양 (그림 전체 공통)"))
         f = QtWidgets.QFormLayout(g)
         self.w_width = _spin(1.0, 12.0, 3.2, 0.1, 2, " in")
         self.w_width.setToolTip(_t("블롯 패널의 가로 길이 (인치). 전체 그림은 라벨만큼 더 넓습니다."))
-        f.addRow(_t("패널 폭"), self.w_width)
+        self._keep(self.w_width)  # 1.5.7: on the blot's page (너비)
         self.w_font = QtWidgets.QComboBox()
         self.w_font.addItems(FONTS)
         self.w_font.setEditable(True)
@@ -1892,10 +1932,9 @@ class FigureEditor(QtWidgets.QWidget):
         self.w_mr = _spin(-500, 2000, 8, 1, None, " px")
         for w_ in (self.w_ml, self.w_mr):
             w_.setToolTip(_t("바깥쪽 레인 박스 밖으로 더 보여줄 블롯 픽셀 (음수 = 안쪽으로 자름). 모든 패널에 같이 적용"))
-        f.addRow(_t("왼쪽 여백"), self.w_ml)  # one value a row: the inspector stays one column wide
-        f.addRow(_t("오른쪽 여백"), self.w_mr)
         self.w_frame = _spin(0.0, 3.0, 0.8, 0.1, 1, " pt")
-        f.addRow(_t("테두리 두께"), self.w_frame)
+        for w_ in (self.w_ml, self.w_mr, self.w_frame):  # 1.5.7: on the blot's page
+            self._keep(w_)
         self.w_dpi = _spin(150, 2400, 600, 50, None, " dpi")
         self.w_dpi.setToolTip(_t("파일 → 'Figure 그림 저장'의 해상도"))
         self.w_dpi.valueChanged.connect(lambda v: self.set("export_dpi", int(v)))
@@ -1907,25 +1946,19 @@ class FigureEditor(QtWidgets.QWidget):
         self.w_bold.toggled.connect(lambda on: self.set("label_bold", on))
         return g
 
+    def _keep(self, w):
+        """A control that is no longer shown under 그림 전체 (1.5.7) but still kept in step."""
+        w.setParent(self._unused)
+
     def _build_contrast(self):
-        g = self._group(_t("표시 대비 (그림에만 적용, 정량과 무관)"))
+        g = self._group(_t("표시 (그림에만 적용, 정량과 무관)"))
         f = QtWidgets.QFormLayout(g)
-        self.w_lo = _spin(0.0, 50.0, 0.5, 0.5, 1, " %")
-        self.w_lo.setToolTip(_t("이 퍼센타일 이하는 흰색"))
-        f.addRow(_t("흰색 기준"), self.w_lo)
-        self.w_hi = _spin(50.0, 100.0, 99.8, 0.1, 2, " %")
-        self.w_hi.setToolTip(_t("이 퍼센타일 이상은 검은색 (낮추면 진해짐)"))
-        f.addRow(_t("검은색 기준"), self.w_hi)
-        self.w_gamma = _spin(0.2, 3.0, 1.0, 0.05, 2)
-        self.w_gamma.setToolTip(_t("1보다 작으면 흐린 밴드가 진해집니다"))
-        f.addRow(_t("감마"), self.w_gamma)
-        self.w_perpanel = _controls_wrap(_t("패널마다 따로 대비 맞춤"))
-        f.addRow(self.w_perpanel)
+        lab = QtWidgets.QLabel(_t("밝기·대비는 블롯마다 고릅니다: 블롯을 우클릭하거나 블롯을 골라 바꾸세요 (처음엔 원본 그대로)."))
+        lab.setWordWrap(True)
+        theme.hint(lab)
+        f.addRow(lab)
         self.w_corr = _controls_wrap(_t("배경 제거한 이미지로 표시"))
         f.addRow(self.w_corr)
-        for w, key in ((self.w_lo, "lo_pct"), (self.w_hi, "hi_pct"), (self.w_gamma, "gamma")):
-            w.valueChanged.connect(lambda v, key=key: self.set(key, v))
-        self.w_perpanel.toggled.connect(lambda on: self.set("per_panel", on))
         self.w_corr.toggled.connect(lambda on: self.set("use_corrected", on))
         return g
 
@@ -2016,15 +2049,14 @@ class FigureEditor(QtWidgets.QWidget):
         self._loading = True
         try:
             pairs = ((self.w_width, "width_in"), (self.w_gap, "panel_gap_in"),
-                     (self.w_frame, "frame_lw"), (self.w_lo, "lo_pct"),
-                     (self.w_hi, "hi_pct"), (self.w_gamma, "gamma"), (self.w_sx0, "strip_x0"), (self.w_sx1, "strip_x1"),
+                     (self.w_frame, "frame_lw"), (self.w_sx0, "strip_x0"), (self.w_sx1, "strip_x1"),
                      (self.w_sdy, "strip_dy"))
             for w, key in pairs:
                 w.setValue(s[key])
             for w_, key in ((self.w_ml, "margin_left_px"), (self.w_mr, "margin_right_px")):
                 w_.setValue(int(s["margin_px"] if s.get(key) is None else s[key]))
             self.w_font.setCurrentText(s["font"])
-            for w, key in ((self.w_bold, "label_bold"), (self.w_perpanel, "per_panel"), (self.w_corr, "use_corrected"),
+            for w, key in ((self.w_bold, "label_bold"), (self.w_corr, "use_corrected"),
                            (self.w_strip, "show_strip"), (self.w_minv, "marker_invert"), (self.w_kda, "show_kda")):
                 w.setChecked(bool(s[key]))
             self.w_dpi.setValue(int(s.get("export_dpi", 600)))
@@ -2033,8 +2065,8 @@ class FigureEditor(QtWidgets.QWidget):
             self.gel_crop_row.setEnabled(full)
             self.w_gel_label.setEnabled(full)
             self.w_gel_label.setText(s.get("gel_label", ""))
-            if self.doc is not None and self.doc.raw is not None and self.doc.analysis.bands:
-                crop = s.get("gel_box") or figure.default_gel_crop(self.doc.analysis, self.doc.raw.shape)
+            if self.doc is not None and self.doc.raw is not None and self.fig_analysis().bands:
+                crop = s.get("gel_box") or figure.default_gel_crop(self.fig_analysis(), self.doc.raw.shape)
                 for sp, v in zip(self.w_gc, crop):
                     sp.setValue(int(v))
             self.w_unit.setCurrentText(s.get("unit", "kDa"))
@@ -2166,13 +2198,13 @@ class FigureEditor(QtWidgets.QWidget):
         m = self.main
         out = {}
         for k, d in enumerate(m.docs):
-            if d.raw is None or d is self.doc or not d.analysis.bands:
+            if d.raw is None or d is self.doc or not self.fig_analysis(d).bands:
                 continue
             sig = m.get_corrected(d) if self.s.get("use_corrected") else d.signal
             mk = getattr(d, "marker", None)
             if mk is not None and d.figure is not None and int(d.figure.get("strip_x1", 0)) <= int(d.figure.get("strip_x0", 0)):
-                d.figure["strip_x0"], d.figure["strip_x1"] = figure.guess_ladder_x(mk, d.analysis)  # its marker strip
-            out[self.doc_id(d)] = {"signal": sig, "analysis": d.analysis, "tag": m.doc_key(k), "name": d.name, "doc": d,
+                d.figure["strip_x0"], d.figure["strip_x1"] = figure.guess_ladder_x(mk, self.fig_analysis(d))  # its marker strip
+            out[self.doc_id(d)] = {"signal": sig, "analysis": self.fig_analysis(d), "tag": m.doc_key(k), "name": d.name, "doc": d,
                                "figure": d.figure or {}, "marker": getattr(d, "marker", None)}
         if self.doc in m.docs:
             out["__own__"] = {"tag": m.doc_key(m.docs.index(self.doc)), "name": self.doc.name, "uid": self.doc.uid}
@@ -2199,7 +2231,7 @@ class FigureEditor(QtWidgets.QWidget):
             own = d is self.doc
             did = self.doc_id(d)
             panels = [p for p in self.s["panels"] if not p.get("doc")] if own else self._foreign(did)
-            ready = own or bool(d.analysis.bands)  # an image without bands stays listed, greyed out
+            ready = own or bool(self.fig_analysis(d).bands)  # an image without bands stays listed, greyed out
             on = own or (ready and bool(panels))
             row = QtWidgets.QWidget()
             hl = QtWidgets.QHBoxLayout(row)
@@ -2217,7 +2249,7 @@ class FigureEditor(QtWidgets.QWidget):
             elif d.mode == core.MODE_GEL:
                 note, color = _t("겔"), None
             else:
-                note, color = _t("레인 {0}개").format(len(figure.lane_centres(d.analysis))), None
+                note, color = _t("레인 {0}개").format(len(figure.lane_centres(self.fig_analysis(d)))), None
             nl = QtWidgets.QLabel(note)
             if color:
                 nl.setStyleSheet(f"color: {color}; font-size: 11px;")
@@ -2236,7 +2268,7 @@ class FigureEditor(QtWidgets.QWidget):
             line, used_w = None, 0
             shown = ({p["row"] for p in panels if p.get("show", True)} if own
                      else {p.get("src_row") for p in panels})
-            for r in d.analysis.rows:
+            for r in self.fig_analysis(d).rows:
                 b = QtWidgets.QPushButton(r.name)
                 b.setCheckable(True)
                 b.setChecked(r.name in shown)
@@ -2288,8 +2320,8 @@ class FigureEditor(QtWidgets.QWidget):
         self.load_from_settings()
 
     def _new_foreign_panel(self, d, name):
-        ri = next((i for i, r in enumerate(d.analysis.rows) if r.name == name), 0)
-        pad = int(round(0.6 * d.analysis.rows[ri].height)) if d.analysis.rows else 4
+        ri = next((i for i, r in enumerate(self.fig_analysis(d).rows) if r.name == name), 0)
+        pad = int(round(0.6 * self.fig_analysis(d).rows[ri].height)) if self.fig_analysis(d).rows else 4
         key = core.unique_name(f"{name} · {d.name}", [p["row"] for p in self.s["panels"]])
         return {"row": key, "src_row": name, "doc": self.doc_id(d), "show": True, "label": f"IB: {name}",
                 "pad_top": pad, "pad_bottom": pad}
@@ -2297,7 +2329,7 @@ class FigureEditor(QtWidgets.QWidget):
     def toggle_image(self, d, on):
         did = self.doc_id(d)
         if on and not self._foreign(did):
-            rows = d.analysis.rows
+            rows = self.fig_analysis(d).rows
             pick = next((r for r in rows if r.role != core.ROLE_CONTROL), rows[0] if rows else None)
             if pick is not None:
                 self.s["panels"].append(self._new_foreign_panel(d, pick.name))
@@ -2322,7 +2354,7 @@ class FigureEditor(QtWidgets.QWidget):
     def _report_missing(self, src):
         """빈 칸 in panels from other images: one line in the canvas footer."""
         msgs = []
-        a = self.doc.analysis
+        a = self.fig_analysis()
         a.ensure_lane_labels()
         for p in self.s["panels"]:
             sd = src.get(p.get("doc") or "")
@@ -2678,7 +2710,7 @@ class FigureEditor(QtWidgets.QWidget):
 
     # ------------------------------------------------------------ fonts and sides
     def _build_fonts(self):
-        g = self._group(_t("글자 크기 · 위치"))
+        g = self._group(_t("글자 크기 (종류별)"))
         f = QtWidgets.QFormLayout(g)
         self.w_fonts = {}
         for key, (label, _) in figure.FONT_CATEGORIES.items():
@@ -2703,8 +2735,8 @@ class FigureEditor(QtWidgets.QWidget):
             cb.addItem(_t("왼쪽"), "left")
             cb.addItem(_t("오른쪽"), "right")
             cb.currentIndexChanged.connect(lambda _=None, cb=cb, key=key: self.set(key, cb.currentData()))
-        f.addRow(_t("단백질 이름 위치"), self.w_prot_side)
-        f.addRow(_t("kDa 눈금 위치"), self.w_kda_side)
+        self._keep(self.w_prot_side)  # 1.5.7: on the blot's page / the kDa tick's page
+        self._keep(self.w_kda_side)
         return g
 
     def set_font(self, key, v):
@@ -3295,8 +3327,24 @@ class FigureEditor(QtWidgets.QWidget):
                 menu.addSeparator()
                 label = figure.FONT_CATEGORIES[cat][0]
                 menu.addAction(_t("'{0}' 전체 글자 크기… ({1:g} pt)").format(label, self.s['fonts'].get(cat, 8)), lambda: self._ask_cat_size(cat))
-        elif kind == "panel":
-            menu.addAction(_t("이 패널 그림에서 숨기기"), lambda: self.delete_selection(sel))
+        elif kind in ("panel", "blot"):
+            p = next((q for q in self.s["panels"] if q["row"] == sel.get("row")), None) if kind == "panel" else None
+            did = (p or {}).get("doc") or "__own__"
+            src = self.sources()
+            tag = (src.get(did) or {}).get("tag", "") if did != "__own__" else src.get("__own__", {}).get("tag", "")
+            t = menu.addAction(_t("밝기·대비 · 블롯 {0}").format(tag))
+            t.setEnabled(False)
+            cur = figure.brightness_of(self.s, did)
+            grp = QtGui.QActionGroup(menu)
+            for key, text in self.BRIGHTNESS:
+                a = menu.addAction(_t(text))
+                a.setCheckable(True)
+                a.setChecked(key == cur)
+                grp.addAction(a)
+                a.triggered.connect(lambda _=False, key=key: self.set_brightness(did, key))
+            if kind == "panel":
+                menu.addSeparator()
+                menu.addAction(_t("이 패널 그림에서 숨기기"), lambda: self.delete_selection(sel))
         else:
             menu.addAction(_t("위에 이름 층 추가"), lambda: self.add_tier_at(0))
         menu.exec(gpos)
@@ -3488,7 +3536,7 @@ class FigureEditor(QtWidgets.QWidget):
         if self.doc is None or self.doc.marker is None:
             self.status(_t("먼저 마커 이미지를 불러오세요"))
             return
-        x0, x1 = figure.guess_ladder_x(self.doc.marker, self.doc.analysis)
+        x0, x1 = figure.guess_ladder_x(self.doc.marker, self.fig_analysis())
         self.set_strip_region(x0, x1, 0)
 
     def fill_kda(self):
@@ -3610,12 +3658,43 @@ class FigureEditor(QtWidgets.QWidget):
         f.addRow(label, sp)
         return sp
 
+    @staticmethod
+    def _p_hint(text):
+        lab = QtWidgets.QLabel(text)
+        lab.setWordWrap(True)
+        theme.hint(lab)
+        return lab
+
     def _p_check(self, f, label, value, on_set, sync=True):
         c = _controls_wrap(label)
         c.setChecked(bool(value))
         c.toggled.connect(lambda on: (on_set(on), self._p_changed(sync)))
         f.addRow(c)
         return c
+
+    BRIGHTNESS = (("raw", "원본 그대로"), ("auto", "자동 대비"))
+
+    def set_brightness(self, did, mode):
+        """1.5.7: 원본 그대로 / 자동 대비 of one blot (all its panels)."""
+        b = self.s.setdefault("brightness", {})
+        if mode == "raw":
+            b.pop(did, None)
+        else:
+            b[did] = mode
+        self.render()
+        if self.selection:
+            QtCore.QTimer.singleShot(0, lambda sel=dict(self.selection): self.show_props(sel))
+
+    def _p_brightness(self, f, did):
+        cb = QtWidgets.QComboBox()
+        for key, text in self.BRIGHTNESS:
+            cb.addItem(_t(text), key)
+        cb.setCurrentIndex(max(0, cb.findData(figure.brightness_of(self.s, did))))
+        cb.setToolTip(_t("원본 그대로: 이 블롯 이미지의 가장 약한 픽셀 = 흰색, 가장 강한 픽셀 = 검정, 그 사이는 직선.\n"
+                         "자동 대비: 패널마다 0.5–99.8 % 구간을 늘려 흐린 밴드를 진하게 보여 줍니다.\n미리보기에서 블롯을 우클릭해도 바꿀 수 있습니다."))
+        cb.currentIndexChanged.connect(lambda _=None: self.set_brightness(did, cb.currentData()))
+        f.addRow(_t("밝기·대비"), cb)
+        return cb
 
     def _p_combo(self, f, label, items, value, on_set, sync=True):
         cb = QtWidgets.QComboBox()
@@ -3629,7 +3708,7 @@ class FigureEditor(QtWidgets.QWidget):
     def on_object_selected(self, sel):
         self.selection = sel
         self.show_props(sel)
-        self.props_tabs.setCurrentIndex(0)
+        self.props_tabs.setCurrentIndex(0 if sel else 1)  # 1.5.7: nothing selected = 그림 전체
         cur = next((i for i, o in enumerate(getattr(self, "_objects", [])) if self._list_sel(o[2]) == sel), -1)
         if hasattr(self, "obj_list"):
             self.obj_list.blockSignals(True)
@@ -3641,6 +3720,8 @@ class FigureEditor(QtWidgets.QWidget):
 
     def show_props(self, sel):
         self._clear_props()
+        if hasattr(self, "props_tabs"):
+            self.props_tabs.setCurrentIndex(0 if sel else 1)  # 1.5.7: nothing selected = 그림 전체
         if not sel or self.doc is None:
             hint = QtWidgets.QLabel(_t("미리보기에서 글자, 단백질 패널, 마커 띠를 클릭하면 여기에서 그 대상을 고칠 수 있습니다.\n\n왼쪽 '그림 안의 것'에서 골라도 됩니다. 글자 크기·대비 같은 전체 설정은 '그림 전체'에 있습니다."))
             hint.setWordWrap(True)
@@ -3725,7 +3806,7 @@ class FigureEditor(QtWidgets.QWidget):
         if acc:
             get, put = acc
             self._p_line(f, _t("내용"), get(), put)
-        else:
+        elif key.startswith("num"):
             lab = QtWidgets.QLabel(_t("(정량값에서 계산된 숫자 — 아래 '정량 숫자 줄'에서 형식을 바꿉니다)"))
             lab.setWordWrap(True)
             f.addRow(lab)
@@ -3774,12 +3855,10 @@ class FigureEditor(QtWidgets.QWidget):
             f = self._p_box(_t("겔 전체 패널"))
             s = self.s
             self._p_line(f, _t("왼쪽 라벨"), s.get("gel_label", ""), lambda v: s.__setitem__("gel_label", v))
-            crop = s.get("gel_box") or figure.default_gel_crop(self.doc.analysis, self.doc.raw.shape)
+            crop = s.get("gel_box") or figure.default_gel_crop(self.fig_analysis(), self.doc.raw.shape)
             s["gel_box"] = list(crop)
             for i, lab in enumerate((_t("왼쪽 x"), _t("위 y"), _t("오른쪽 x"), _t("아래 y"))):
                 self._p_num(f, lab, int(crop[i]), 0, 100000, 1, None, " px", lambda v, i=i: s["gel_box"].__setitem__(i, int(v)))
-            self._p_combo(f, _t("형태"), [(_t("겔 전체 한 패널"), "full"), (_t("단백질(행)별 잘라내기"), "rows")], s.get("layout", "rows"),
-                          lambda v: s.__setitem__("layout", v))
             return
         p = next((p for p in self.s["panels"] if p["row"] == row), None)
         if p is None:
@@ -3799,54 +3878,49 @@ class FigureEditor(QtWidgets.QWidget):
         f.addRow(lab)
 
     def _props_blot(self):
-        """The blot of this image (Board A): 보기 · 너비 · 잘라낼 영역 / 밝기 범위 · 감마 · 테두리 /
-        kDa 눈금 · 단백질 이름 · 글자 크기."""
+        """The blot of this image (1.5.7: its own settings only): 너비 · 좌우 여백 · 잘라낼 영역 /
+        밝기·대비 · 테두리 / 단백질 이름 위치. Figure-wide things (fonts, sizes, gaps) are under 그림 전체."""
         s = self.s
         src = self.sources()
         tag = src.get("__own__", {}).get("tag", "")
         f = self._p_box(_t("블롯 · {0}").format(tag))
-        self._p_combo(f, _t("보기"), [(_t("레인별 자르기"), "rows"), ("Full blot", "full")], s.get("layout", "rows"),
-                      lambda v: s.__setitem__("layout", v))
         self._p_num(f, _t("너비"), round(float(s["width_in"]) * 25.4, 1), 10, 400, 1, 1, " mm",
                     lambda v: s.__setitem__("width_in", float(v) / 25.4))
+        for key, label in (("margin_left_px", _t("왼쪽 여백")), ("margin_right_px", _t("오른쪽 여백"))):
+            v = int(s["margin_px"] if s.get(key) is None else s[key])
+            sp = self._p_num(f, label, v, -500, 2000, 1, None, " px", lambda v, key=key: s.__setitem__(key, int(v)))
+            if sp is not None:
+                sp.setToolTip(_t("바깥쪽 레인 박스 밖으로 더 보여줄 블롯 픽셀 (음수 = 안쪽으로 자름). 모든 패널에 같이 적용"))
         b = QtWidgets.QPushButton(_t("초기화"))
 
         def reset_crop():
             s["margin_left_px"] = s["margin_right_px"] = None
             s["gel_box"] = None
+            a = self.fig_analysis()
             for p in s["panels"]:
                 if not p.get("doc"):
-                    ri = next((i for i, r in enumerate(self.doc.analysis.rows) if r.name == p["row"]), None)
+                    ri = next((i for i, r in enumerate(a.rows) if r.name == p["row"]), None)
                     if ri is not None:
-                        p["pad_top"] = p["pad_bottom"] = int(round(0.6 * self.doc.analysis.rows[ri].height))
+                        p["pad_top"] = p["pad_bottom"] = int(round(0.6 * a.rows[ri].height))
             self._p_changed()
         b.clicked.connect(reset_crop)
         lab = QtWidgets.QLabel(_t("잘라낼 영역"))
         lab.setToolTip(_t("미리보기에서 더블클릭 후 패널 가장자리를 끌어 정합니다"))
         f.addRow(lab, b)
         f = self._p_box("")
-        self._p_check(f, _t("밝기 범위 자동 (패널마다)"), s.get("per_panel", True), lambda on: s.__setitem__("per_panel", on))
-        self._p_num(f, _t("감마"), float(s["gamma"]), 0.2, 4.0, 0.05, 2, "", lambda v: s.__setitem__("gamma", float(v)))
+        self._p_brightness(f, "__own__")
+        if figure.brightness_of(s) == "auto":
+            self._p_check(f, _t("패널마다 따로 대비 맞춤"), s.get("per_panel", True), lambda on: s.__setitem__("per_panel", on))
+            self._p_num(f, _t("감마"), float(s["gamma"]), 0.2, 4.0, 0.05, 2, "", lambda v: s.__setitem__("gamma", float(v)))
         self._p_check(f, _t("테두리 선"), float(s.get("frame_lw", 0.8)) > 0,
                       lambda on: s.__setitem__("frame_lw", (s.get("_frame_lw_on") or 0.8) if on else
                                                (s.__setitem__("_frame_lw_on", s.get("frame_lw") or 0.8) or 0.0)))
+        if float(s.get("frame_lw", 0.8)) > 0:
+            self._p_num(f, _t("테두리 두께"), float(s.get("frame_lw", 0.8)), 0.1, 5.0, 0.1, 2, " pt",
+                        lambda v: s.__setitem__("frame_lw", float(v)))
         f = self._p_box("")
-        kda_now = "hide" if not s.get("show_kda") else s.get("kda_side", "left")
-
-        def set_kda(v):
-            s["show_kda"] = v != "hide"
-            if v != "hide":
-                s["kda_side"] = v
-        self._p_combo(f, _t("kDa 눈금"), [(_t("왼쪽"), "left"), (_t("오른쪽"), "right"), (_t("숨김"), "hide")], kda_now, set_kda)
         self._p_combo(f, _t("단백질 이름"), [(_t("왼쪽"), "left"), (_t("오른쪽"), "right")], s.get("protein_side", "left"),
                       lambda v: s.__setitem__("protein_side", v))
-        base = float(s["fonts"].get("protein", s.get("font_size", 8.0)))
-
-        def set_size(v):
-            for key, (_, fac) in figure.FONT_CATEGORIES.items():
-                s["fonts"][key] = round(float(v) * fac, 1)
-            s["font_size"] = float(v)
-        self._p_num(f, _t("글자 크기"), base, 4, 30, 0.5, 1, " pt", set_size)
         if any(p.get("doc") for p in s["panels"]):
             self._props_multi()
 
@@ -3872,13 +3946,13 @@ class FigureEditor(QtWidgets.QWidget):
         sd = src.get(p["doc"])
         f = self._p_box(_t("{0}  ·  {1}").format(p.get('label'), sd['tag'] if sd else _t("(닫힌 이미지)")))
         others = [(f"{m.doc_key(k)} · {d.name}", self.doc_id(d)) for k, d in enumerate(m.docs)
-                  if d.raw is not None and d is not self.doc and d.analysis.bands]
+                  if d.raw is not None and d is not self.doc and self.fig_analysis(d).bands]
 
         def set_doc(did):
             d = src[did]["doc"]
             p["doc"] = did
-            if p.get("src_row") not in [r.name for r in d.analysis.rows] and d.analysis.rows:
-                p["src_row"] = d.analysis.rows[0].name
+            if p.get("src_row") not in [r.name for r in self.fig_analysis(d).rows] and self.fig_analysis(d).rows:
+                p["src_row"] = self.fig_analysis(d).rows[0].name
                 p["label"] = f"IB: {p['src_row']}"
             p.pop("lane_map", None)
             QtCore.QTimer.singleShot(0, lambda: self.on_object_selected({"kind": "panel", "row": p["row"]}))
@@ -3898,9 +3972,11 @@ class FigureEditor(QtWidgets.QWidget):
             f.addRow(_t("레인"), lab)
         self._p_line(f, _t("라벨"), p.get("label", ""), lambda v: p.__setitem__("label", v))
         f = self._p_box("")
-        self._p_check(f, _t("밝기 범위 자동 (이 이미지만)"), p.get("auto_range", True), lambda on: p.__setitem__("auto_range", on))
-        self._p_num(f, _t("감마"), float(p.get("gamma", s["gamma"])), 0.2, 4.0, 0.05, 2, "",
-                    lambda v: p.__setitem__("gamma", float(v)))
+        self._p_brightness(f, p["doc"])
+        if figure.brightness_of(s, p["doc"]) == "auto":
+            self._p_check(f, _t("밝기 범위 자동 (이 이미지만)"), p.get("auto_range", True), lambda on: p.__setitem__("auto_range", on))
+            self._p_num(f, _t("감마"), float(p.get("gamma", s["gamma"])), 0.2, 4.0, 0.05, 2, "",
+                        lambda v: p.__setitem__("gamma", float(v)))
         self._p_num(f, _t("패널 높이"), float(p.get("height_k", 1.0)), 0.3, 4.0, 0.1, 1, " ×",
                     lambda v: p.__setitem__("height_k", float(v)))
         self._p_num(f, _t("위 여백"), int(p.get("pad_top", 0)), -500, 2000, 1, None, " px", lambda v: p.__setitem__("pad_top", int(v)))
@@ -3938,19 +4014,13 @@ class FigureEditor(QtWidgets.QWidget):
         s = self.s
         f = self._p_box(_t("마커 띠"))
         W = self.doc.raw.shape[1] if self.doc is not None and self.doc.raw is not None else 10000
-        self._p_num(f, _t("가로 시작"), int(s["strip_x0"]), 0, W, 1, None, " px", lambda v: s.__setitem__("strip_x0", int(v)))
-        self._p_num(f, _t("가로 끝"), int(s["strip_x1"]), 0, W, 1, None, " px", lambda v: s.__setitem__("strip_x1", int(v)))
+        _ = W
         self._p_num(f, _t("세로 보정"), int(s.get("strip_dy", 0)), -5000, 5000, 1, None, " px", lambda v: s.__setitem__("strip_dy", int(v)))
         self._p_num(f, _t("블롯과의 간격"), float(s.get("strip_gap_in", 0.0)) * 25.4, 0.0, 50.0, 0.5, 1, " mm",
                     lambda v: s.__setitem__("strip_gap_in", float(v) / 25.4))
         self._p_check(f, _t("반전 (어두운 ladder / 흰 배경)"), s.get("marker_invert", True), lambda on: s.__setitem__("marker_invert", on))
         self._p_check(f, _t("그림에 표시"), s.get("show_strip"), lambda on: s.__setitem__("show_strip", on))
-        b = QtWidgets.QPushButton(_t("마커 영역 자동으로 찾기"))
-        b.clicked.connect(lambda: (self.auto_strip(), self.show_props(self.selection)))
-        f.addRow(b)
-        b = QtWidgets.QPushButton(_t("마커 보며 영역 직접 정하기"))
-        b.clicked.connect(lambda: (self.right.setCurrentIndex(1), self.ref_region_btn.setChecked(True)))
-        f.addRow(b)
+        f.addRow(self._p_hint(_t("마커 영역과 크기는 메인 창 '1 마커 정의'에서 정합니다.")))
 
     def _props_kda(self, i):
         kda = sorted((k for k in self.s["kda"] if k.get("kda") not in (None, "")), key=lambda k: k["y"])
@@ -3959,13 +4029,15 @@ class FigureEditor(QtWidgets.QWidget):
         k = kda[i]
         unit = self.s.get("unit", "kDa")
         f = self._p_box(_t("크기 눈금 ({0})").format(unit))
-        self._p_num(f, _t("크기"), float(k["kda"]), 0.1, 100000.0, 1.0, 1, f" {unit}", lambda v: k.__setitem__("kda", float(v)))
-        self._p_num(f, _t("위치 y"), float(k["y"]), 0.0, 100000.0, 1.0, 0, " px", lambda v: k.__setitem__("y", float(v)))
-        self._p_combo(f, _t("눈금 위치 (전체)"), [(_t("왼쪽"), "left"), (_t("오른쪽"), "right")], self.s.get("kda_side", "left"),
-                      lambda v: self.s.__setitem__("kda_side", v))
-        b = QtWidgets.QPushButton(_t("이 눈금 삭제"))
-        b.clicked.connect(lambda: (self.s["kda"].remove(k), self.preview.select(None), self.load_from_settings(), self.show_props(None)))
-        f.addRow(b)
+        s = self.s
+        now = s.get("kda_side", "left") if s.get("show_kda") else "hide"
+
+        def set_side(v):
+            s["show_kda"] = v != "hide"
+            if v != "hide":
+                s["kda_side"] = v
+        self._p_combo(f, _t("눈금 위치 (전체)"), [(_t("왼쪽"), "left"), (_t("오른쪽"), "right"), (_t("숨김"), "hide")], now, set_side)
+        f.addRow(self._p_hint(_t("눈금 값({0} {1})과 위치는 메인 창 '1 마커 정의'에서 정합니다.").format(k["kda"], unit)))
 
     def _props_number(self, ni):
         if ni >= len(self.s.get("numbers", [])):
@@ -3996,7 +4068,7 @@ class FigureEditor(QtWidgets.QWidget):
             if od.figure is None:
                 od.figure = figure.default_settings()
             H, W = sd["signal"].shape
-            x0, y0, x1, y1 = od.figure.get("gel_box") or figure.default_gel_crop(od.analysis, (H, W))
+            x0, y0, x1, y1 = od.figure.get("gel_box") or figure.default_gel_crop(self.fig_analysis(od), (H, W))
             if edge == "top":
                 y0 = min(max(0, y0 + d), y1 - 4)
             elif edge == "bottom":
@@ -4010,7 +4082,7 @@ class FigureEditor(QtWidgets.QWidget):
             return
         if self.s.get("layout") == "full":
             H, W = self.doc.raw.shape
-            x0, y0, x1, y1 = self.s.get("gel_box") or figure.default_gel_crop(self.doc.analysis, (H, W))
+            x0, y0, x1, y1 = self.s.get("gel_box") or figure.default_gel_crop(self.fig_analysis(), (H, W))
             if edge == "top":
                 y0 = min(max(0, y0 + d), y1 - 4)
             elif edge == "bottom":
@@ -4100,8 +4172,8 @@ class FigureEditor(QtWidgets.QWidget):
             d = src[did]["doc"]
             if not d.measurements:
                 continue
-            lm = figure.panel_lane_map(self.doc.analysis, self.s, p, d.analysis,
-                                       figure.lane_pairs(self.doc.analysis, self.doc.uid, d.analysis, did))
+            lm = figure.panel_lane_map(self.fig_analysis(), self.s, p, self.fig_analysis(d),
+                                       figure.lane_pairs(self.fig_analysis(), self.doc.uid, self.fig_analysis(d), did))
             res, _ = self.main.image_results(d)
             for name, v in res.items():
                 if np.size(v) <= 1:
@@ -4264,7 +4336,7 @@ class FigureEditor(QtWidgets.QWidget):
         t.setPos(x_blot + 4, -30)
         pen = QtGui.QPen(QtGui.QColor("#e65100"), 1.5, Qt.DashLine)
         pen.setCosmetic(True)
-        panels, x0, x1 = figure.layout_panels(d.analysis, self.s, (H, W))
+        panels, x0, x1 = figure.layout_panels(self.fig_analysis(d), self.s, (H, W))
         for p, _, y0, y1 in panels:
             sc.addRect(x_blot + x0, y0, x1 - x0, y1 - y0, pen)
         total_w = x_blot + W
@@ -4295,14 +4367,14 @@ class FigureEditor(QtWidgets.QWidget):
     # ------------------------------------------------------------ preview / export
     def ready(self) -> bool:
         d = self.doc
-        return d is not None and d.raw is not None and bool(d.analysis.bands)
+        return d is not None and d.raw is not None and bool(self.fig_analysis(d).bands)
 
     def render(self):
         if not self.ready():
             return
         try:
             src = self.sources()
-            layout = figure.render(self.fig, self._display_source(), self.doc.analysis, self.s, self.doc.marker,
+            layout = figure.render(self.fig, self._display_source(), self.fig_analysis(), self.s, self.doc.marker,
                                    self.resolve_numbers(), sources=src)
             self._report_missing(src)
             self.preview.set_layout(layout)

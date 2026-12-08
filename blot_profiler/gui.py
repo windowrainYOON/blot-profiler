@@ -3099,6 +3099,9 @@ class MainWindow(QtWidgets.QMainWindow):
         self.find_btn.setEnabled(ok)
         self.find_btn.setText(_t("밴드 찾기 (레인 {0} × 행 {1})").format(len(a.lane_lines), len(a.protein_lines)) if ok else _t("밴드 찾기"))
         self.update_coach()
+        if not a.bands and not getattr(self, "_filling_names", False) and hasattr(self, "prot_grid"):
+            self.fill_lanes_table()  # 1.5.7: name tables follow the lines while nothing is detected
+            self.fill_rows_table()
         box = self.pline_box
         while box.count():
             it = box.takeAt(0)
@@ -3206,6 +3209,17 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def fill_lanes_table(self):
         a = self.analysis
+        if not a.bands and len(a.lane_lines) > len(a.lane_labels):  # 1.5.7: names before any band is found
+            used = set(a.lane_labels)
+            k = 1
+            while len(a.lane_labels) < len(a.lane_lines):
+                while f"L{k}" in used:
+                    k += 1
+                a.lane_labels.append(f"L{k}")
+                used.add(f"L{k}")
+        if not a.bands and a.lane_lines and len(a.lane_labels) > len(a.lane_lines):  # a lane line was deleted
+            del a.lane_labels[len(a.lane_lines):]
+            del a.lane_roles[len(a.lane_lines):]
         a.ensure_lane_labels()
         core.sync_lane_roles(a)
         g = self.lane_grid
@@ -3232,13 +3246,33 @@ class MainWindow(QtWidgets.QMainWindow):
         self.fill_groupings()
         self.fill_basis_combo()
         self.refresh_steps()
-        self.refresh_lines_card()
+        self._filling_names = True
+        try:
+            self.refresh_lines_card()
+        finally:
+            self._filling_names = False
         self.view.rebuild_lines()
 
     def fill_rows_table(self):
         a = self.analysis
         g = self.prot_grid
         self._clear_grid(g)
+        if not a.rows and a.protein_lines:  # 1.5.7: one name per protein line, before any band is found
+            for i, p in enumerate(a.protein_lines):
+                g.addWidget(controls.color_dot("#d70015", 10), i, 0)
+                e = QtWidgets.QLineEdit(str(p.get("row") or ""))
+                e.setToolTip(_t("이 단백질 선의 단백질 이름 — 밴드를 찾으면 그대로 쓰입니다"))
+                e.editingFinished.connect(lambda i=i, e=e: self.rename_pline(i, e.text()))
+                g.addWidget(e, i, 1)
+                cb = QtWidgets.QComboBox()
+                for role in (core.ROLE_CONTROL, core.ROLE_TARGET):
+                    cb.addItem(ROLE_SHORT[role], role)
+                cb.setCurrentIndex(max(0, cb.findData(p.get("role", core.ROLE_TARGET))))
+                cb.currentIndexChanged.connect(lambda _=None, i=i, cb=cb: self.set_pline_role(i, cb.currentData()))
+                g.addWidget(cb, i, 2)
+            g.setColumnStretch(1, 1)
+            self.update_sel_card()
+            return
         for i, r in enumerate(a.rows):
             g.addWidget(controls.color_dot(row_color(i).name(), 10), i, 0)
             e = QtWidgets.QLineEdit(r.name)
@@ -3434,6 +3468,24 @@ class MainWindow(QtWidgets.QMainWindow):
             if p.get("row") == old:
                 p["row"] = new
         self.structure_changed()
+
+    def rename_pline(self, i, text):
+        """1.5.7: name the protein of a red line (no bands yet)."""
+        a = self.analysis
+        text = text.strip()
+        if not text or i >= len(a.protein_lines) or a.protein_lines[i].get("row") == text:
+            return
+        a.protein_lines[i]["row"] = core.unique_name(text, [str(p.get("row")) for k, p in enumerate(a.protein_lines) if k != i])
+        a.protein_lines[i]["user"] = True
+        self.view.rebuild_lines()
+        self.refresh_lines_card()
+        self._figure_changed(self.doc)
+
+    def set_pline_role(self, i, role):
+        a = self.analysis
+        if i < len(a.protein_lines):
+            a.protein_lines[i]["role"] = role
+            self._figure_changed(self.doc)
 
     def set_lane_role(self, i, role):
         a = self.analysis
@@ -5963,22 +6015,55 @@ class MainWindow(QtWidgets.QMainWindow):
             return
         self.set_transform(d, dict(d.transform, angle=float(v), crop=None))
 
+    def _moved_marker(self, d: ImageDoc, old: dict, new: dict):
+        """1.5.7: the marker bands (with their sizes) and strip of image ``d`` in the new geometry, when
+        only the fine angle or the crop changes (the auto tilt of 검출, levelling by a protein line).
+        They used to be dropped, so sizes typed in 마커 정의 never reached the Figure.
+        Returns (kda, (strip_x0, strip_x1)) or None (other changes: positions are dropped)."""
+        f = d.figure or {}
+        marks = f.get("kda") or []
+        x0, x1 = float(f.get("strip_x0", 0) or 0), float(f.get("strip_x1", 0) or 0)
+        if not marks and x1 <= x0:
+            return None
+        if old.get("rot90", 0) % 4 != new.get("rot90", 0) % 4 or old.get("region") != new.get("region"):
+            return None
+        host = d.raw_orig if (self.marker_in_blot(d) or d.marker_orig is None) else d.marker_orig
+        if host is None:
+            return None
+        base = core.apply_transform(host, dict(old, angle=0.0, crop=None)).shape
+        cx = (x0 + x1) / 2.0 if x1 > x0 else 0.0
+        pts = core.map_points([(cx, float(k["y"])) for k in marks], base, old, new)
+        kda = [dict(k, y=float(round(y, 1))) for k, (_, y) in zip(marks, pts)]
+        if x1 > x0:  # the strip keeps its width around the ladder's new centre
+            ys = [float(k["y"]) for k in marks] or [base[0] / 2.0]
+            (ncx, _), = core.map_points([(cx, float(np.median(ys)))], base, old, new)
+            hw = (x1 - x0) / 2.0
+            strip = (int(round(max(0.0, ncx - hw))), int(round(ncx + hw)))
+        else:
+            strip = (0, 0)
+        return kda, strip
+
     def set_transform(self, d: ImageDoc, tf: dict, redetect: bool = True):
         """Rotate/crop image ``d`` (and its marker); boxes are found again in the new geometry."""
         if d.raw_orig is None:
             return
+        old = dict(d.transform or {})
         d.transform = {"rot90": int(tf.get("rot90", 0)) % 4, "angle": float(tf.get("angle", 0.0) or 0.0),
                        "crop": tf.get("crop"), "region": tf.get("region", d.transform.get("region")),
                        "region_tag": tf.get("region_tag", d.transform.get("region_tag", ""))}
+        moved = self._moved_marker(d, old, d.transform)  # 1.5.7: before the pictures change
         d.raw = core.apply_transform(d.raw_orig, d.transform)
         if d.marker_orig is not None:
             d.marker = core.apply_transform(d.marker_orig, d.transform)
         self._make_signal(d)
         if d.figure:  # positions in pixels belong to the old geometry
-            d.figure["kda"] = []
             d.figure["gel_box"] = None
-            if d.marker is not None and d.analysis.bands:
-                d.figure["strip_x0"], d.figure["strip_x1"] = 0, 0
+            if moved is not None:  # a fine turn / crop only: the marker bands and sizes turn with it
+                d.figure["kda"], (d.figure["strip_x0"], d.figure["strip_x1"]) = moved
+            else:
+                d.figure["kda"] = []
+                if d.marker is not None and d.analysis.bands:
+                    d.figure["strip_x0"], d.figure["strip_x1"] = 0, 0
         if d is self.doc:
             self.sync_orient_widgets()
             self.update_display(reset_zoom=True)
@@ -6118,6 +6203,7 @@ class MainWindow(QtWidgets.QMainWindow):
                          protein_lines=red or None, only_on_lines=not self.extra_bands.isChecked())
         if True:  # 1.3: names and roles kept whatever the marker kind
             role_of = {r.name: r.role for r in old.rows}
+            role_of.update({p["row"]: p["role"] for p in red if p.get("role") and p.get("row") not in role_of})
             n_red = len(red)
             for i, r in enumerate(a.rows):  # keep the user's names and roles when re-detecting
                 if i < n_red:  # a red-line row: named after its line, its role follows that name
@@ -7006,7 +7092,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 continue
             if d.figure is None:  # the figure tab would create these; saved and reopened states stay equal
                 d.figure = figure.apply_mode_defaults(figure.default_settings(), d.analysis, d.mode)
-            figure.sync_settings(d.figure, d.analysis, d.raw.shape)
+            figure.sync_settings(d.figure, core.figure_analysis(d.analysis, d.raw.shape), d.raw.shape)
             marker = (d.figure or {}).get("marker_path") if d.marker is not None else None
             images.append({
                 "image_path": d.image_path,  # older versions read this
@@ -7339,7 +7425,7 @@ class MainWindow(QtWidgets.QMainWindow):
             doc.analysis = core.Analysis.from_dict(im.get("analysis") or {})
             doc.analysis.ensure_lane_labels()
             doc.figure = im.get("figure") or figure.default_settings()
-            figure.sync_settings(doc.figure, doc.analysis, doc.raw.shape)  # as the figure tab would
+            figure.sync_settings(doc.figure, core.figure_analysis(doc.analysis, doc.raw.shape), doc.raw.shape)  # as the figure tab would
             self._make_signal(doc)
             self.measure_doc(doc)
             mref = im.get("marker") or ((doc.figure or {}).get("marker_path") if doc.figure else None)
