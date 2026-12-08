@@ -155,7 +155,11 @@ def _owner(ed, button):
 
 def test_image_without_bands_stays_listed(tmp_path):
     w, ed = _window(tmp_path, n=3)
-    w.docs[0].analysis.bands = []
+    a = w.docs[0].analysis
+    a.bands = []
+    ed.refresh_blots()  # 1.5.7: its lane and protein lines are enough for the figure
+    assert _boxes(ed)["I1"].isEnabled()
+    a.lane_lines, a.protein_lines = [], []  # nothing to draw from: listed, greyed out
     ed.refresh_blots()
     box = _boxes(ed)
     assert set(box) == {"I1", "I2", "I3"}

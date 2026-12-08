@@ -37,6 +37,7 @@ FIGURE_DEFAULTS = {
     "lo_pct": 0.5,  # display contrast: percentile shown as white
     "hi_pct": 99.8,  # percentile shown as black
     "gamma": 1.0,
+    "brightness": {},  # 1.5.7: per blot ("__own__" or another image's id): "raw" (default) or "auto"
     "per_panel": True,  # contrast per panel (else one for the whole image)
     "use_corrected": False,  # show the background-corrected image
     "frame_lw": 0.8,
@@ -158,6 +159,20 @@ def _stretch(img: np.ndarray, lo_pct: float, hi_pct: float, gamma: float, ref: O
     if abs(gamma - 1.0) > 1e-9:
         x = x ** gamma
     return x
+
+
+def brightness_of(s: dict, did: Optional[str] = None) -> str:
+    """How a blot is shown (1.5.7): "raw" = the original intensities, one straight line from the
+    image's weakest to strongest pixel for every panel (the default); "auto" = contrast stretched
+    by percentiles (lo_pct/hi_pct, gamma)."""
+    return (s.get("brightness") or {}).get(did or "__own__", "raw")
+
+
+def _raw(img: np.ndarray, whole: np.ndarray) -> np.ndarray:
+    """Original look: 0 = the weakest pixel of the whole blot image, 1 = its strongest; linear."""
+    ok = whole[np.isfinite(whole)]
+    lo, hi = (float(ok.min()), float(ok.max())) if ok.size else (0.0, 1.0)
+    return np.clip((img - lo) / max(hi - lo, 1e-12), 0.0, 1.0)
 
 
 def _text_w(text: str, fs: float) -> float:
@@ -944,15 +959,21 @@ def render(fig, signal: np.ndarray, a: core.Analysis, s: dict, marker: Optional[
             crop, fa, fb, _ = foreign_shifted(src_d["signal"], src_d["analysis"], y0, y1, centres, x0px, x1px, span,
                                               pairs_of(p["doc"]))
             ok = np.isfinite(crop)
-            ref = crop[ok] if ok.any() else np.zeros(1)
-            if not p.get("auto_range", True):
-                ref = src_d["signal"]
-            disp = _stretch(np.where(ok, crop, np.median(ref)), s["lo_pct"], s["hi_pct"],
-                            float(p.get("gamma", s["gamma"])), ref)
+            if brightness_of(s, p["doc"]) == "raw":
+                disp = _raw(np.where(ok, crop, 0.0), src_d["signal"])
+            else:
+                ref = crop[ok] if ok.any() else np.zeros(1)
+                if not p.get("auto_range", True):
+                    ref = src_d["signal"]
+                disp = _stretch(np.where(ok, crop, np.median(ref)), s["lo_pct"], s["hi_pct"],
+                                float(p.get("gamma", s["gamma"])), ref)
             disp[~ok] = 0.0  # 빈 칸: white
         else:
             crop = src[y0:y1, x0px:x1px]
-            disp = _stretch(crop, s["lo_pct"], s["hi_pct"], s["gamma"], None if s.get("per_panel", True) else ref_all)
+            if brightness_of(s) == "raw":
+                disp = _raw(crop, src)
+            else:
+                disp = _stretch(crop, s["lo_pct"], s["hi_pct"], s["gamma"], None if s.get("per_panel", True) else ref_all)
         px0, pw_ = left, panel_w
         if foreign:  # the frame spans the other blot's lanes only (first to last lane)
             c0 = int(max(0, min(fa - x0px, x1px - x0px - 1)))
