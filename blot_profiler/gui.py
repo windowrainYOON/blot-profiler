@@ -2577,6 +2577,16 @@ class MainWindow(QtWidgets.QMainWindow):
 
         self.figure_editor = FigureEditor(self)
         self.fig_win = FigureWindow(self, self.figure_editor)
+        # 1.6.0: the pages of the 1.5 window (밴드 값 · 정량 · 여러 이미지) are still built for the code and
+        # exports that read them, but kept hidden; the quantification window draws its own page
+        self._old_quant = QtWidgets.QWidget()
+        _ol = QtWidgets.QVBoxLayout(self._old_quant)
+        _ol.addWidget(self._scroll(self._build_bands_tab()))
+        _ol.addWidget(self._build_results_tab())
+        _ol.addWidget(self._scroll(self._build_multi_tab()))
+        self._old_quant.hide()
+        self.quants: List[dict] = []  # 1.6.0 정량 목록 (quant.py)
+        self.quant_id: Optional[str] = None
         self.quant_win = QuantWindow(self)
         self.step = 0
 
@@ -4134,9 +4144,6 @@ class MainWindow(QtWidgets.QMainWindow):
         qm = self.menuBar().addMenu(_t("정량·그래프"))
         qm.addAction(_t("정량·그래프 창 열기"), self.open_quant_window).setShortcut("Ctrl+G")
         qm.addSeparator()
-        for key, text in (("bands", _t("밴드 값")), ("quant", _t("정량")), ("multi", _t("여러 이미지"))):
-            qm.addAction(text, lambda k=key: self.open_quant_window(k))
-        qm.addSeparator()
         qm.addAction(_t("측정 다시 하기"), lambda: self.quant_win.remeasure())
         qm.addAction(_t("이 그래프의 데이터 (CSV)…"), self.export_graph_csv)
         qm.addAction(_t("그래프 이미지…"), lambda: self.export_plot())
@@ -5088,7 +5095,53 @@ class MainWindow(QtWidgets.QMainWindow):
                 msgs.append(f"{self.doc_key(k)} {name}: {e}")
         return res, msgs
 
+    # ---- 1.6.0 정량 목록
+    def key_of_uid(self, uid) -> str:
+        k = next((k for k, d in enumerate(self.docs) if d.uid == uid), None)
+        return self.doc_key(k) if k is not None else "?"
+
+    def active_quant(self) -> dict:
+        from . import quant as qm
+
+        if not self.quants:
+            self.quants = qm.migrate(self)
+        q = next((x for x in self.quants if x["id"] == self.quant_id), None)
+        if q is None:
+            q = self.quants[0]
+            self.quant_id = q["id"]
+        if q.get("auto"):  # follows the roles of the 레인 / 단백질 step until edited here
+            fresh = qm.migrate(self)[0]
+            q.update({k: fresh[k] for k in ("targets", "control", "ref")})
+        return q
+
+    def set_active_quant(self, q: dict):
+        cur = next((x for x in self.quants if x["id"] == self.quant_id), None)
+        if cur is not None:
+            cur["graph"] = json.loads(json.dumps(self.graph_opts))
+        self.quant_id = q["id"]
+        if q.get("graph"):
+            self.set_graph_opts(json.loads(json.dumps(q["graph"])))
+        self.recompute_results()
+        self.quant_win.sync_look()
+
     def quant_pooled(self):
+        """[(image key, results, lane names)] of the checked images, and messages (1.6.0: of the
+        active quantification)."""
+        from . import quant as qm
+
+        q = self.active_quant()
+        r = qm.compute(q, self.quant_docs(), self.basis_of, self.key_of_uid, self.loaded_docs())
+        self._quant_detail = r["detail"]
+        self._quant_msgs = r["msgs"]
+        return r["pooled"], r["msgs"]
+
+    def refresh_after_lane_names(self):
+        self.fill_lanes_table() if hasattr(self, "fill_lanes_table") else None
+        self.view.refresh_items()
+        self.recompute_results()
+        self._figure_changed(self.doc)
+
+    def quant_pooled_15(self):
         """[(image key, results, lane names)] of the checked images, and messages."""
         out, msgs = [], []
         for d in self.quant_docs():
@@ -5112,6 +5165,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.fill_series_rows()
         self.fill_results_table()
         self.replot()
+        if hasattr(self, "quant_win"):
+            self.quant_win.refresh()
         if hasattr(self, "fig_win") and not self.fig_win.isVisible():
             self.figure_editor.dirty = True  # numbers in the figure may have changed
 
@@ -5140,7 +5195,8 @@ class MainWindow(QtWidgets.QMainWindow):
         if names and all(n.endswith(" (Net)") for n in names):
             ylabel = "Net intensity (raw)"
         else:
-            ylabel = "Relative intensity" if self.ref_name else "Ratio"
+            ref = self.active_quant().get("ref") if self.quants else self.ref_name
+            ylabel = "Relative intensity" if ref else "Ratio"
         st = self.graph_style()
         self._graph_ax = graph._draw(self.plot.fig, xl, data, ylabel, st)
         self.plot.canvas.draw_idle()
@@ -7132,10 +7188,19 @@ class MainWindow(QtWidgets.QMainWindow):
                 "auto_gel_crop": self.auto_gel_crop.isChecked(), "graph": dict(self.graph_opts),
                 "quant": {"ref_name": self.ref_name, "ctrl_name": self.ctrl_name, "formulas": self.formulas_all,
                           "series_on": self.series_on, "excluded": [k for k, d in enumerate(self.docs)
-                                                                    if not getattr(d, "in_quant", True)]},
+                                                                    if not getattr(d, "in_quant", True)],
+                          "quants": self._quants_json(), "active": self.quant_id},
                 "detect_extra_bands": self.extra_bands.isChecked(),
             },
         }
+
+    def _quants_json(self):
+        from . import quant as qm
+
+        cur = next((x for x in self.quants if x["id"] == self.quant_id), None)
+        if cur is not None:
+            cur["graph"] = json.loads(json.dumps(self.graph_opts))
+        return [qm.to_json(q) for q in self.quants]
 
     # ---------------------------------------------------------------- unsaved changes
     def _fingerprint(self) -> str:
@@ -7349,6 +7414,10 @@ class MainWindow(QtWidgets.QMainWindow):
                 if k < len(docs):
                     docs[k].in_quant = False
             self.extra_bands.setChecked(bool(ui.get("detect_extra_bands", False)))
+            from . import quant as qm
+
+            self.quants = [qm.from_json(x) for x in q.get("quants", [])]  # [] = made from the 1.5 choices
+            self.quant_id = q.get("active")
             self.set_graph_opts(ui.get("graph") or {})
             self.cur = min(int(ui.get("current_image", 0)), len(docs) - 1)
             self.refresh_doc_tabs()
@@ -7712,6 +7781,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.cur = 0
         self.big_groups, self.multi_formulas, self.formulas_all = [], [], []
         self.ref_name, self.ctrl_name, self._ref_default = None, None, True
+        self.quants, self.quant_id = [], None
         self.project_path = None
         self.refresh_doc_tabs()
         self.switch_doc(0)
