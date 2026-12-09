@@ -135,8 +135,12 @@ def test_formula_field_typing():
     from blot_profiler.quant_window import FormulaField
 
     app = QtWidgets.QApplication.instance() or gui.App([])  # noqa: F841
+    # windows left open by earlier tests keep the focus (and their Backspace shortcuts) otherwise
+    for w in QtWidgets.QApplication.topLevelWidgets():
+        w.hide()
     f = FormulaField()
     f.show()
+    f.activateWindow()
     f.set_tokens([("t", "", "A")], True)
     f.setFocus()
     got = []
