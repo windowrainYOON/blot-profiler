@@ -1,3 +1,3 @@
 """Blot Profiler: western blot band detection and quantification."""
 
-__version__ = "1.5.8"
+__version__ = "1.6.0"

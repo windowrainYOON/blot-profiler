@@ -101,6 +101,7 @@ def _draw(fig, xlabels: List[str], data: List[Tuple[str, List[np.ndarray]]], yla
             marker = (own.get(name) or {}).get("marker") or MARKERS[si % len(MARKERS)]
             dot_face = "white" if _dark(fill) and kind != "points_mean" else ("black" if kind != "points_mean" else fill)
             label = shown.get(name, name)
+            first = next((i for i, g in enumerate(groups) if np.isfinite(np.asarray(g, float)).any()), 0)
             for xi, vals in enumerate(groups):
                 vals = np.asarray(vals, float)
                 vals = vals[np.isfinite(vals)]
@@ -111,14 +112,14 @@ def _draw(fig, xlabels: List[str], data: List[Tuple[str, List[np.ndarray]]], yla
                 m, e, n = summary(vals, st.get("err", "sd"))
                 if kind in ("bar_points", "bars"):
                     ax.bar(x, m, width * 0.82, color=fill, edgecolor="black", linewidth=lw_bar,
-                           label=label if xi == 0 else None, zorder=2, gid=f"series:{name}")
+                           label=label if xi == first else None, zorder=2, gid=f"series:{name}")
                     if n > 1:  # PRISM: error bar above the bar only
                         ax.errorbar(x, m, yerr=[[0], [e]], fmt="none", ecolor="black", elinewidth=lw_err,
                                     capsize=cap, capthick=lw_err, zorder=3)
                 else:  # scatter dot plot: mean line with error bars both ways
                     half = width * 0.32
                     ax.plot([x - half, x + half], [m, m], color="black", lw=lw_err * 1.3, zorder=3,
-                            label=label if xi == 0 else None, solid_capstyle="butt")
+                            label=label if xi == first else None, solid_capstyle="butt")
                     if n > 1:
                         ax.errorbar(x, m, yerr=e, fmt="none", ecolor="black", elinewidth=lw_err,
                                     capsize=cap * 0.8, capthick=lw_err, zorder=3)
@@ -134,7 +135,15 @@ def _draw(fig, xlabels: List[str], data: List[Tuple[str, List[np.ndarray]]], yla
                        width=float(st["axis_lw"]), labelsize=float(st["tick_size"]))
         ax.set_xticks(range(len(xlabels)))
         rot = st.get("x_rot", "auto")
-        rot = (45 if max(len(str(s)) for s in xlabels) > 4 else 0) if rot in ("auto", None) else int(rot)
+        if rot in ("auto", None):
+            # 1.6.0: turn the names only when they would run into each other at this figure size
+            fs = float(st["tick_size"]) + 1
+            frac = 0.5 if (st.get("legend", True) and not st.get("legend_pos") and k > 0 and data[0][0]) else 0.72
+            slot = fig.get_size_inches()[0] * 72 * frac / max(1, len(xlabels))  # pt per x position
+            need = (max(len(str(s)) for s in xlabels) + 1) * fs * 0.62
+            rot = 0 if need <= slot else (45 if slot * 0.71 >= fs * 1.05 else 90)
+        else:
+            rot = int(rot)
         ax.set_xticklabels(xlabels, rotation=rot, ha="right" if rot and rot < 90 else "center",
                            fontsize=float(st["tick_size"]) + 1, fontweight=weight)
         for lab in ax.get_yticklabels():
