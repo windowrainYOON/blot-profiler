@@ -391,7 +391,7 @@ class BlotStrip(QtWidgets.QWidget):
         d = self.doc
         key = (id(d), id(d.signal), d.invert, len(d.analysis.bands))
         if key != self._img_key:
-            from .gui import to_qimage
+            from .gui import rgb_qimage, to_qimage
 
             img = d.signal if d.signal is not None else d.raw
             if img.ndim == 3:
@@ -399,7 +399,8 @@ class BlotStrip(QtWidgets.QWidget):
             x0, y0, x1, y1 = self._crop()
             sub = np.asarray(img[y0:y1, x0:x1], float)
             lo, hi = np.percentile(sub, [1, 99.7]) if sub.size else (0, 1)
-            self._img = to_qimage(sub, lo, hi, invert=True)
+            rgb = d.rgb
+            self._img = rgb_qimage(rgb[y0:y1, x0:x1]) if rgb is not None else to_qimage(sub, lo, hi, invert=True)
             self._img_key = key
         return self._img
 
@@ -1001,7 +1002,7 @@ class QuantWindow(QtWidgets.QMainWindow):
         names = []
         for d in self.main.loaded_docs():
             for r in d.analysis.rows:
-                if r.role != core.ROLE_IGNORE and r.name not in names and not (d.analysis.ladder_row and r.name == d.analysis.ladder_row):
+                if r.name not in names and not (d.analysis.ladder_row and r.name == d.analysis.ladder_row):
                     names.append(r.name)
         return names
 
@@ -1399,11 +1400,57 @@ class QuantWindow(QtWidgets.QMainWindow):
         hb.addWidget(QtWidgets.QLabel("mm"))
         f.addRow(_t("크기"), hb)
         lay.addWidget(g)
+        g, f = controls.card(_t("그래프 영역"))
+        self.area_auto = controls.switch("", True)
+        self.area_auto.toggled.connect(self._area_auto)
+        f.addRow(_t("자동 맞춤"), self.area_auto)
+        self.margin_sp = []
+        for label in (_t("왼쪽 여백"), _t("아래 여백"), _t("오른쪽 여백"), _t("위 여백")):
+            sp = QtWidgets.QDoubleSpinBox()
+            sp.setRange(0, 60)
+            sp.setDecimals(1)
+            sp.setSingleStep(1)
+            sp.setSuffix(" %")
+            sp.setFixedWidth(76)
+            theme.plain_number(sp)
+            sp.valueChanged.connect(self._margins_changed)
+            f.addRow(label, sp)
+            self.margin_sp.append(sp)
+        lay.addWidget(g)
         b = _link("＋ " + _t("글자 상자"), lambda: (main.add_text_box(), main.replot()))
         lay.addWidget(b)
         lay.addWidget(controls.hint(_t("그래프의 막대를 누르면 색·점 모양·범례 이름을 바꿉니다. 제목·범례·글자 상자는 끌어서 옮기고 더블클릭으로 고칩니다.")))
         lay.addStretch(1)
         return w
+
+    def _area_auto(self, on):
+        """Auto off: start from where the axes are now, then each margin is set by hand."""
+        if on:
+            self.main.graph_opts["margins"] = None
+        else:
+            ax = getattr(self.main, "_graph_ax", None)
+            p = ax.get_position() if ax is not None else None
+            mg = [p.x0, p.y0, 1 - p.x1, 1 - p.y1] if p is not None else [0.15, 0.2, 0.05, 0.05]
+            self.main.graph_opts["margins"] = [round(v * 100, 1) for v in mg]
+        self._sync_margins()
+        self.main.replot()
+
+    def _margins_changed(self, *_):
+        if self._building or self.area_auto.isChecked():
+            return
+        self.main.graph_opts["margins"] = [sp.value() for sp in self.margin_sp]
+        self.main.replot()
+
+    def _sync_margins(self):
+        mg = self.main.graph_opts.get("margins")
+        self.area_auto.blockSignals(True)
+        self.area_auto.setChecked(not mg)
+        self.area_auto.blockSignals(False)
+        for sp, v in zip(self.margin_sp, mg or [0, 0, 0, 0]):
+            sp.blockSignals(True)
+            sp.setValue(float(v))
+            sp.setEnabled(bool(mg))
+            sp.blockSignals(False)
 
     def _font_size(self, v):
         o = self.main.graph_opts
@@ -1455,6 +1502,7 @@ class QuantWindow(QtWidgets.QMainWindow):
             self.size_w.setValue(int(w_mm))
             self.size_h.setValue(int(h_mm))
             self.pool_cb.setCurrentIndex(0 if o.get("by_condition", True) else 1)
+            self._sync_margins()
         finally:
             self._building = False
         self.aspect.fit()
@@ -1588,6 +1636,7 @@ class QuantWindow(QtWidgets.QMainWindow):
         was = quant.is_formula(q)
         if not was and tokens == quant.default_tokens(q):
             return
+        q["auto"] = False
         q["tokens"] = [tuple(t) for t in tokens] or [("n", "")][:0]
         if not q["tokens"]:
             q["tokens"] = []
@@ -1627,7 +1676,7 @@ class QuantWindow(QtWidgets.QMainWindow):
             h = m.addAction(f"{self.main.doc_key(k)} · {d.name} — " + _t("레인 {0}").format(d.analysis.n_lanes) + (f" · {note}" if note else ""))
             h.setEnabled(False)
             for r in d.analysis.rows:
-                if r.role == core.ROLE_IGNORE:
+                if d.analysis.ladder_row and r.name == d.analysis.ladder_row:
                     continue
                 m.addAction(f"   {r.name}", lambda d=d, n=r.name: self._insert([("t", d.uid, n)]))
 
@@ -1652,6 +1701,7 @@ class QuantWindow(QtWidgets.QMainWindow):
 
     def set_role(self, name, role):
         q = self.q()
+        q["auto"] = False  # chosen here: no longer follows the roles of the main window
         if quant.is_formula(q) and role in ("T", "C"):
             q["tokens"] = None
         tg = [t for t in (q.get("targets") or []) if t != name]
@@ -1670,7 +1720,7 @@ class QuantWindow(QtWidgets.QMainWindow):
         v = self.ctrl_cb.currentData()
         if v is None:
             return
-        self.set_role(v, "C") if v else (self.q().__setitem__("control", ""), self.changed())
+        self.set_role(v, "C") if v else (self.q().update(control="", auto=False), self.changed())
 
     def _pair_picked(self, *_):
         v = self.pair_cb.currentData()
@@ -1683,7 +1733,7 @@ class QuantWindow(QtWidgets.QMainWindow):
         self.changed()
 
     def _ref_picked(self, *_):
-        self.q()["ref"] = self.ref_cb.currentData()
+        self.q().update(ref=self.ref_cb.currentData(), auto=False)
         self.changed()
 
     def toggle_box(self, uid, row, lane):
@@ -1723,7 +1773,7 @@ class QuantWindow(QtWidgets.QMainWindow):
         self.changed()
 
     def _set_ref(self, lab):
-        self.q()["ref"] = lab
+        self.q().update(ref=lab, auto=False)
         self.changed()
 
     def lane_menu(self, d, lane, gpos):
@@ -1736,14 +1786,12 @@ class QuantWindow(QtWidgets.QMainWindow):
         m.exec(gpos)
 
     def protein_menu(self, d, name, gpos):
-        q = self.q()
         m = QtWidgets.QMenu(self)
         h = m.addAction(name)
         h.setEnabled(False)
-        if quant.is_formula(q):
-            m.addAction(_t("수식에 넣기 (이미지마다)"), lambda: self._insert([("t", "", name)]))
-            m.addAction(_t("수식에 넣기 ({0}의 값만)").format(self.key_of(d.uid)), lambda: self._insert([("t", d.uid, name)]))
-            m.addSeparator()
+        m.addAction(_t("수식에 넣기 (이미지마다)"), lambda: self._insert([("t", "", name)]))
+        m.addAction(_t("수식에 넣기 ({0}의 값만)").format(self.key_of(d.uid)), lambda: self._insert([("t", d.uid, name)]))
+        m.addSeparator()
         m.addAction(_t("Target으로 (그래프에 추가)"), lambda: self.set_role(name, "T"))
         m.addAction(_t("Control로 (나누는 값)"), lambda: self.set_role(name, "C"))
         m.addAction(_t("안 씀"), lambda: self.set_role(name, "N"))

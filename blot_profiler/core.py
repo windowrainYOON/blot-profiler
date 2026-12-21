@@ -61,6 +61,40 @@ def load_image(path: str) -> np.ndarray:
     return arr.astype(np.float64)
 
 
+def load_rgb(path: str) -> Optional[np.ndarray]:
+    """The file's colours as uint8 RGB (H, W, 3) for display only, or None for a grey image.
+    Quantification always uses :func:`load_image` (brightness)."""
+    from PIL import Image
+
+    try:
+        with Image.open(path) as im:
+            if im.mode not in ("RGB", "RGBA", "P", "CMYK", "YCbCr", "LAB", "HSV"):
+                return None
+            arr = np.asarray(im.convert("RGB"))
+    except Exception:
+        try:
+            import tifffile
+
+            arr = np.asarray(tifffile.imread(path))
+        except Exception:
+            return None
+        while arr.ndim > 3:
+            arr = arr[0]
+        if arr.ndim != 3:
+            return None
+        if arr.shape[-1] not in (3, 4) and arr.shape[0] in (3, 4):
+            arr = np.moveaxis(arr, 0, -1)
+        if arr.shape[-1] not in (3, 4):
+            return None
+        arr = arr[..., :3].astype(np.float64)
+        arr = np.clip(arr / max(float(arr.max()), 1e-12) * 255.0, 0, 255).astype(np.uint8)
+    if arr.ndim != 3:
+        return None
+    if np.array_equal(arr[..., 0], arr[..., 1]) and np.array_equal(arr[..., 1], arr[..., 2]):
+        return None  # grey picture saved as RGB
+    return np.ascontiguousarray(arr)
+
+
 def needs_inversion(img: np.ndarray) -> bool:
     """True when bands are dark on a light background (the usual film/ECL look).
 
@@ -1575,10 +1609,10 @@ def apply_transform(img: np.ndarray, tf: Optional[dict]) -> np.ndarray:
     out = np.rot90(img, k=int(tf.get("rot90", 0)) % 4)
     ang = float(tf.get("angle", 0.0) or 0.0)
     if abs(ang) > 1e-6:
-        out = ndi.rotate(out, ang, reshape=True, order=1, mode="constant", cval=float(np.median(out)))
+        out = ndi.rotate(out, ang, axes=(1, 0), reshape=True, order=1, mode="constant", cval=float(np.median(out)))
     crop = tf.get("crop")
     if crop:
-        H, W = out.shape
+        H, W = out.shape[:2]
         x0, y0, x1, y1 = (int(round(v)) for v in crop)
         x0, x1 = sorted((max(0, min(W, x0)), max(0, min(W, x1))))
         y0, y1 = sorted((max(0, min(H, y0)), max(0, min(H, y1))))

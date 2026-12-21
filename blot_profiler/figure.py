@@ -625,7 +625,8 @@ def stack_positions(order: List[Tuple[str, object]]) -> List[Optional[str]]:
 
 
 def render(fig, signal: np.ndarray, a: core.Analysis, s: dict, marker: Optional[np.ndarray] = None,
-           numbers: Optional[List[dict]] = None, sources: Optional[dict] = None, preview: bool = False) -> dict:
+           numbers: Optional[List[dict]] = None, sources: Optional[dict] = None, preview: bool = False,
+           rgb: Optional[np.ndarray] = None) -> dict:
     """Draw the figure into the matplotlib ``fig`` (it is cleared and resized).
 
     ``numbers`` are resolved number rows: ``{label, texts (one per lane), pos}``
@@ -635,6 +636,7 @@ def render(fig, signal: np.ndarray, a: core.Analysis, s: dict, marker: Optional[
 
     ``sources`` are the other open images for panels taken from them (multi-blot figure);
     ``preview`` adds their grey source tags (I1, I2 …), which are never exported.
+    ``rgb`` (and ``sources[..]["rgb"]``): a colour picture is shown in its own colours (uint8 RGB).
     """
     from matplotlib.backends.backend_agg import FigureCanvasAgg
 
@@ -936,6 +938,7 @@ def render(fig, signal: np.ndarray, a: core.Analysis, s: dict, marker: Optional[
         prev_p = p
         h = panel_h(it)
         foreign = bool(p.get("doc"))
+        col = None  # the panel in its own colours (colour picture)
         sx0 = left - strip_gap - strip_w
         if ri == MISSING:  # its image is not open: a grey placeholder keeps the place
             ax = fig.add_axes([left / total_w, (total_h - y - h) / total_h, panel_w / total_w, h / total_h])
@@ -968,8 +971,15 @@ def render(fig, signal: np.ndarray, a: core.Analysis, s: dict, marker: Optional[
                 disp = _stretch(np.where(ok, crop, np.median(ref)), s["lo_pct"], s["hi_pct"],
                                 float(p.get("gamma", s["gamma"])), ref)
             disp[~ok] = 0.0  # 빈 칸: white
+            srgb = src_d.get("rgb")
+            if srgb is not None:  # colour picture: each channel moved the same way, 빈 칸 white
+                ch = [foreign_shifted(srgb[..., c], src_d["analysis"], y0, y1, centres, x0px, x1px, span,
+                                      pairs_of(p["doc"]))[0] for c in range(3)]
+                col = np.clip(np.nan_to_num(np.stack(ch, axis=-1) / 255.0, nan=1.0), 0, 1)
         else:
             crop = src[y0:y1, x0px:x1px]
+            if rgb is not None and rgb.shape[:2] == src.shape[:2]:
+                col = rgb[y0:y1, x0px:x1px] / 255.0
             if brightness_of(s) == "raw":
                 disp = _raw(crop, src)
             else:
@@ -979,9 +989,13 @@ def render(fig, signal: np.ndarray, a: core.Analysis, s: dict, marker: Optional[
             c0 = int(max(0, min(fa - x0px, x1px - x0px - 1)))
             c1 = int(max(c0 + 1, min(fb - x0px, x1px - x0px)))
             disp = disp[:, c0:c1]
+            col = col[:, c0:c1] if col is not None else None
             px0, pw_ = left + c0 * scale, max((c1 - c0) * scale, 0.01)
         ax = fig.add_axes([px0 / total_w, (total_h - y - h) / total_h, pw_ / total_w, h / total_h])
-        ax.imshow(1.0 - disp, cmap="gray", vmin=0, vmax=1, aspect="auto", interpolation="antialiased")
+        if col is not None:
+            ax.imshow(col, aspect="auto", interpolation="antialiased")
+        else:
+            ax.imshow(1.0 - disp, cmap="gray", vmin=0, vmax=1, aspect="auto", interpolation="antialiased")
         _frame(ax, s["frame_lw"])
         if multi and s.get("show_src", True):  # source tag under the protein name (출처 표시)
             tag = sources[p["doc"]]["tag"] if foreign else sources.get("__own__", {}).get("tag", "")

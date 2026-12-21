@@ -1593,6 +1593,8 @@ class FigureEditor(QtWidgets.QWidget):
         self.obj_title.setStyleSheet("font-weight: 700;")
         self.obj_list = _ctl.SideList()
         self.obj_list.itemClicked.connect(lambda it: self.select_from_list(self.obj_list.row(it)))
+        self.obj_list.setContextMenuPolicy(Qt.CustomContextMenu)  # right-click: take it out of the figure
+        self.obj_list.customContextMenuRequested.connect(self.objects_menu)
         # drag a panel row to change the order of the panels (여러 블롯: 끌어서 순서)
         self.obj_list.setDragDropMode(QtWidgets.QAbstractItemView.InternalMove)
         self.obj_list.setDefaultDropAction(Qt.MoveAction)
@@ -2112,6 +2114,9 @@ class FigureEditor(QtWidgets.QWidget):
                     name = _t("레인 이름") if t.get("auto") else _t("이름 층 · ") + (
                         (t.get("condition") or "").strip() or " ".join(x for x in figure.tier_texts(s, t)[:4] if x))
                     objs.append((f"⋮⋮ {name}"[:40], own_tag if multi and t.get("auto") else "", {"kind": "tier", "ti": ident}))
+                    if (t.get("condition") or "").strip():
+                        objs.append((f"      {t['condition'].strip().replace('|', ' ')}"[:40], _t("조건 글자"),
+                                     {"kind": "text", "key": f"cond:{ident}", "child": True}))
                 else:
                     gs = t.get("groups", [])
                     title = _t("그룹 층 {0}").format(ident + 1)
@@ -2159,6 +2164,82 @@ class FigureEditor(QtWidgets.QWidget):
             it.setForeground(grey if sel.get("child") else QtGui.QBrush())
         self.obj_list.blockSignals(False)
 
+    def objects_menu(self, pos):
+        """Right-click on a row of 그림 안의 것: take that thing out of the figure."""
+        it = self.obj_list.itemAt(pos)
+        row = self.obj_list.row(it) if it is not None else -1
+        if not 0 <= row < len(self._objects):
+            return
+        title, _, sel = self._objects[row]
+        self.select_from_list(row)
+        menu = QtWidgets.QMenu(self)
+        h = menu.addAction(title.replace("⋮⋮", "").strip()[:40])
+        h.setEnabled(False)
+        why = self._cannot_remove(sel)
+        a = menu.addAction(_t("그림에서 빼기"), lambda: self.remove_object(sel))
+        a.setEnabled(not why)
+        if why:
+            a.setToolTip(why)
+            menu.setToolTipsVisible(True)
+        menu.exec(self.obj_list.viewport().mapToGlobal(pos))
+
+    def _cannot_remove(self, sel) -> str:
+        """Why the row ``sel`` cannot be taken out ("" = it can)."""
+        kind = sel.get("kind")
+        if kind == "blot":
+            return _t("블롯 설정은 뺄 수 없어요")
+        if kind == "panel" and sel["row"] == figure.GEL_ROW:
+            return _t("기준 이미지의 블롯은 뺄 수 없어요")
+        return ""
+
+    def remove_object(self, sel):
+        s = self.s
+        kind = sel.get("kind")
+        if self._cannot_remove(sel):
+            return
+        if kind == "tier":
+            t = s["tiers"][sel["ti"]]
+            if t.get("auto"):  # the lane names: emptied, so the tier is not drawn
+                for lane in s["lanes"]:
+                    lane["text"] = ""
+                self.preview.select(None)
+                self.load_from_settings()
+            else:
+                self.delete_tier_at(sel["ti"])
+            return
+        if kind == "panel":
+            row = sel["row"]
+            if row.startswith(figure.GEL_ROW + ":"):  # another image's whole blot: that image leaves the figure
+                d = next((x for x in self.main.docs if self.doc_id(x) == row.split(":", 1)[1]), None)
+                if d is not None:
+                    self.toggle_image(d, False)
+                return
+            self.delete_selection(sel)
+            return
+        if kind == "num":
+            if 0 <= sel["idx"] < len(s.get("numbers", [])):
+                del s["numbers"][sel["idx"]]
+            self.preview.select(None)
+            self.fill_numbers()
+            self.load_from_settings()
+            return
+        if kind == "strip":
+            s["show_strip"] = False
+            self.preview.select(None)
+            self.load_from_settings()
+            return
+        key = sel.get("key", "")
+        if key.startswith("kda:"):
+            s["show_kda"] = False
+            self.preview.select(None)
+            self.load_from_settings()
+        elif key.startswith("cond:"):
+            s["tiers"][int(key.split(":")[1])]["condition"] = ""
+            self.preview.select(None)
+            self.load_from_settings()
+        else:  # a group bar
+            self.delete_selection(sel)
+
     def _on_objects_moved(self):
         """A row was dragged in 그림 안의 것: the figure follows the list's order (group bars go
         with their tier; they move between tiers only on the canvas)."""
@@ -2204,7 +2285,7 @@ class FigureEditor(QtWidgets.QWidget):
             mk = getattr(d, "marker", None)
             if mk is not None and d.figure is not None and int(d.figure.get("strip_x1", 0)) <= int(d.figure.get("strip_x0", 0)):
                 d.figure["strip_x0"], d.figure["strip_x1"] = figure.guess_ladder_x(mk, self.fig_analysis(d))  # its marker strip
-            out[self.doc_id(d)] = {"signal": sig, "analysis": self.fig_analysis(d), "tag": m.doc_key(k), "name": d.name, "doc": d,
+            out[self.doc_id(d)] = {"signal": sig, "rgb": d.rgb, "analysis": self.fig_analysis(d), "tag": m.doc_key(k), "name": d.name, "doc": d,
                                "figure": d.figure or {}, "marker": getattr(d, "marker", None)}
         if self.doc in m.docs:
             out["__own__"] = {"tag": m.doc_key(m.docs.index(self.doc)), "name": self.doc.name, "uid": self.doc.uid}
@@ -4144,6 +4225,10 @@ class FigureEditor(QtWidgets.QWidget):
         if d is None or not d.measurements:
             return out
         a = d.analysis
+        for qid, name, v in self.main.quant_results(d):  # 1.6: the quantifications of the 정량 window
+            if v.size > 1:
+                v = core.group_values_on_lanes(a, d.basis, v) if d.basis else core.lanes_from_results(a, v)
+                out.append((f"quant:{qid}:{name}", _t("정량 · {0}").format(name) + (f" [{d.basis}]" if d.basis else ""), v))
         res, _ = self.main.image_results(d)
         for name, v in res.items():
             if np.size(v) > 1:
@@ -4175,13 +4260,15 @@ class FigureEditor(QtWidgets.QWidget):
             lm = figure.panel_lane_map(self.fig_analysis(), self.s, p, self.fig_analysis(d),
                                        figure.lane_pairs(self.fig_analysis(), self.doc.uid, self.fig_analysis(d), did))
             res, _ = self.main.image_results(d)
-            for name, v in res.items():
+            items = [(f"quant:{qid}:{name}", _t("정량 · {0}").format(name), v) for qid, name, v in self.main.quant_results(d)]
+            items += [(f"res:{name}", name, v) for name, v in res.items()]
+            for key, name, v in items:
                 if np.size(v) <= 1:
                     continue
                 v = np.asarray(v, float)
                 v = core.group_values_on_lanes(d.analysis, d.basis, v) if d.basis else core.lanes_from_results(d.analysis, v)
                 fig_v = np.array([v[j] if j is not None and j < v.size else np.nan for j in lm], float)
-                out.append((f"src:{did}:res:{name}", f"{src[did]['tag']} · {name}", fig_v))
+                out.append((f"src:{did}:{key}", f"{src[did]['tag']} · {name}", fig_v))
         return out
 
     def multi_sources(self):
@@ -4258,7 +4345,7 @@ class FigureEditor(QtWidgets.QWidget):
     def _number_source(self, n, cb):
         old_default = n.get("_default_label")
         n["source"] = cb.currentData()
-        label = cb.currentText().replace(" (Net, raw)", "").replace(_t("[여러 이미지] "), "")
+        label = cb.currentText().replace(" (Net, raw)", "").replace(_t("[여러 이미지] "), "").replace(_t("정량 · {0}").format(""), "")
         if not n.get("label") or n.get("label") == old_default:
             n["label"] = label
             n["_default_label"] = label
@@ -4276,7 +4363,7 @@ class FigureEditor(QtWidgets.QWidget):
             QtWidgets.QMessageBox.information(self, _t("정량 숫자"), _t("먼저 정량값이 있어야 합니다 (밴드 박스와 단백질 그룹)."))
             return
         key, label, _ = sources[0]
-        label = label.replace(" (Net, raw)", "")
+        label = label.replace(" (Net, raw)", "").replace(_t("정량 · {0}").format(""), "")
         self.s["numbers"].append({"source": key, "label": label, "_default_label": label, "pos": "bottom",
                                   "decimals": 2, "rel_lane": None})
         self.fill_numbers()
@@ -4375,7 +4462,7 @@ class FigureEditor(QtWidgets.QWidget):
         try:
             src = self.sources()
             layout = figure.render(self.fig, self._display_source(), self.fig_analysis(), self.s, self.doc.marker,
-                                   self.resolve_numbers(), sources=src)
+                                   self.resolve_numbers(), sources=src, rgb=self.doc.rgb)
             self._report_missing(src)
             self.preview.set_layout(layout)
             self.refresh_objects()  # 그림 안의 것 follows the figure's order (1.4.9)

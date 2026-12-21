@@ -81,6 +81,13 @@ def to_qimage(img: np.ndarray, lo: float, hi: float, invert: bool = False) -> Qt
     return q.copy()
 
 
+def rgb_qimage(rgb: np.ndarray) -> QtGui.QImage:
+    """A colour picture (uint8 RGB) as it is in the file."""
+    a = np.ascontiguousarray(rgb, dtype=np.uint8)
+    h, w = a.shape[:2]
+    return QtGui.QImage(a.data, w, h, 3 * w, QtGui.QImage.Format_RGB888).copy()
+
+
 # --------------------------------------------------------------------------
 # Image view with draggable band boxes
 # --------------------------------------------------------------------------
@@ -2371,6 +2378,24 @@ class ImageDoc:
         self.raw_orig: Optional[np.ndarray] = None  # the file as loaded (before rotation/crop)
         self.marker_orig: Optional[np.ndarray] = None
         self.alias: str = ""  # 1.5.6: the user's own name for the image (sidebar 이름 바꾸기), saved with the project
+
+    _rgb_files: Dict[str, Optional[np.ndarray]] = {}  # path -> the file's colours (shared by its regions)
+
+    @property
+    def rgb(self) -> Optional[np.ndarray]:
+        """The picture in its own colours (uint8 RGB, same geometry as ``raw``) for display, or None
+        for a grey image. Bands are always measured on the brightness (``raw``)."""
+        if not self.image_path or self.raw is None:
+            return None
+        key = (self.image_path, json.dumps(self.transform or {}, sort_keys=True, default=str))
+        if getattr(self, "_rgb_key", None) != key:
+            if self.image_path not in ImageDoc._rgb_files:
+                ImageDoc._rgb_files[self.image_path] = core.load_rgb(self.image_path)
+            orig = ImageDoc._rgb_files[self.image_path]
+            out = core.apply_transform(orig, self.transform) if orig is not None else None
+            self._rgb = out if out is not None and out.shape[:2] == self.raw.shape else None
+            self._rgb_key = key
+        return self._rgb
 
     @property
     def name(self) -> str:
@@ -5114,6 +5139,24 @@ class MainWindow(QtWidgets.QMainWindow):
             q.update({k: fresh[k] for k in ("targets", "control", "ref")})
         return q
 
+    def quant_results(self, d: "ImageDoc") -> List[tuple]:
+        """[(quantification id, series name, values per result lane)] of image ``d`` for every
+        quantification of the 정량 list (what the Figure's number rows can show)."""
+        from . import quant as qm
+
+        if not d.measurements:
+            return []
+        self.active_quant()  # makes the list from the 1.5 choices when there is none yet
+        out = []
+        for q in self.quants:
+            try:
+                r = qm.compute(q, [d], self.basis_of, self.key_of_uid, self.loaded_docs())
+            except Exception:  # noqa: BLE001  (a half-typed formula must not break the Figure)
+                continue
+            for name, v in ((r["detail"].get(d.uid) or {}).get("rel") or {}).items():
+                out.append((q["id"], name, np.atleast_1d(np.asarray(v, float))))
+        return out
+
     def set_active_quant(self, q: dict):
         cur = next((x for x in self.quants if x["id"] == self.quant_id), None)
         if cur is not None:
@@ -5950,7 +5993,8 @@ class MainWindow(QtWidgets.QMainWindow):
         span = hi_p - lo_p
         lo = lo_p + span * self.contrast_lo.value() / 1000.0 * 0.9
         hi = lo_p + span * (0.1 + 0.9 * self.contrast_hi.value() / 1000.0)
-        self.view.set_image(to_qimage(img, lo, hi, invert=True), reset_zoom=reset_zoom)
+        rgb = None if self.show_corrected.isChecked() else self.doc.rgb
+        self.view.set_image(rgb_qimage(rgb) if rgb is not None else to_qimage(img, lo, hi, invert=True), reset_zoom=reset_zoom)
 
     def toggle_labels(self, on):
         self.view.show_labels = on
@@ -7821,9 +7865,11 @@ class MainWindow(QtWidgets.QMainWindow):
             self.replot()
         else:
             self.replot_multi()
-        fig.tight_layout()
+        manual = bool(self.graph_opts.get("margins")) and canvas is self.plot  # 그래프 영역 set by hand: keep it
+        if not manual:
+            fig.tight_layout()
         try:
-            self.save_figure_file(fig, p, int(dpi or self.prefs["figure"].get("export_dpi", 600)))
+            self.save_figure_file(fig, p, int(dpi or self.prefs["figure"].get("export_dpi", 600)), tight=not manual)
         finally:
             fig.set_size_inches(*old)
             canvas.canvas.draw_idle()
