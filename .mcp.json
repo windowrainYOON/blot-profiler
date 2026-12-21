@@ -1,0 +1,31 @@
+{
+  "mcpServers": {
+    "blot-profiler": {
+      "type": "stdio",
+      "command": "uv",
+      "args": [
+        "run",
+        "-q",
+        "--no-project",
+        "--directory",
+        "/Users/changwooyoon/Developer/blot-profiler",
+        "--with",
+        "mcp",
+        "--with",
+        "numpy",
+        "--with",
+        "scipy",
+        "--with",
+        "scikit-image",
+        "--with",
+        "tifffile",
+        "--with",
+        "pillow",
+        "python",
+        "-m",
+        "blot_profiler.mcp_server"
+      ],
+      "env": {}
+    }
+  }
+}
