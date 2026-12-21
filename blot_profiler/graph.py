@@ -171,8 +171,13 @@ def _draw(fig, xlabels: List[str], data: List[Tuple[str, List[np.ndarray]]], yla
         for i, tb in enumerate(st.get("texts") or []):
             ax.text(float(tb.get("x", 0.5)), float(tb.get("y", 0.9)), tb.get("text", ""), transform=ax.transAxes,
                     fontsize=float(tb.get("size", st["legend_size"])), gid=f"text:{i}", zorder=6)
-        # margins are worked out again at every draw: the graph follows the window and nothing is cut
-        fig.set_layout_engine("tight", pad=0.6)
+        mg = st.get("margins")  # [left, bottom, right, top] % of the figure, set by hand
+        if mg:
+            fig.set_layout_engine(None)
+            l, b, r, t = (float(x) / 100.0 for x in mg)
+            fig.subplots_adjust(left=l, bottom=b, right=max(l + 0.05, 1 - r), top=max(b + 0.05, 1 - t))
+        else:  # margins are worked out again at every draw: the graph follows the window and nothing is cut
+            fig.set_layout_engine("tight", pad=0.6)
         return ax
 
 
