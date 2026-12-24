@@ -14,6 +14,7 @@ from matplotlib.figure import Figure
 from . import core, figure
 from .ui import glass, theme
 from .i18n import _t  # noqa: E402
+from .ui.controls import ElideLabel as _controls_elide, WrapCheckBox as _controls_wrap, fit_inspector, tip_choices  # noqa: E402
 
 FONTS = ["Arial", "Helvetica", "Times New Roman", "AppleGothic"]
 PREVIEW_DPI = 200
@@ -321,7 +322,9 @@ class PreviewLabel(QtWidgets.QLabel):
     Click: select a text, a lane cell, a tier (its ⋮⋮ grip), a panel or the marker strip.
     Drag a text: move it; its corner squares: font size; the circle above it: angle.
     Drag across lane cells (or across a panel): select several lanes; right-click for groups.
-    Drag a tier's grip up/down: move the whole tier. Drag on empty paper: select by rectangle.
+    Drag a tier's grip up/down: move the whole tier (also between or under the blots).
+    Drag a group bar up/down: only that bar goes to another group tier, or to a new one between
+    two rows (1.4.9). Drag on empty paper: select by rectangle.
     Double-click, Enter or just typing: edit the text in place (several cells at once).
     """
 
@@ -335,8 +338,8 @@ class PreviewLabel(QtWidgets.QLabel):
     textResized = QtCore.Signal(str, float)  # key, factor
     textRotated = QtCore.Signal(str, float)  # key, angle (degrees, counter-clockwise)
     groupResized = QtCore.Signal(int, int, int, int)  # tier, group, first lane, last lane
-    tierMoved = QtCore.Signal(int, int)  # tier index, new index
-    panelMoved = QtCore.Signal(str, int)  # 1.4.5: panel row, insertion point among the panels shown
+    stackMoved = QtCore.Signal(str, object, int)  # 1.4.9: "tier"/"panel", tier index / row, insertion point in stack_items()
+    barMoved = QtCore.Signal(int, int, object, int)  # 1.4.9: tier, group, ("tier", ti) | ("new", insertion point), lane shift
     keyAction = QtCore.Signal(str, dict)  # "delete" | "bold" | "italic" | "bigger" | "smaller" | "dup", selection
     toolAction = QtCore.Signal(str, object, dict)  # mini toolbar: action, value, selection
 
@@ -464,6 +467,74 @@ class PreviewLabel(QtWidgets.QLabel):
             return None
         return sum(1 for p in ps if p["y"] + p["h"] / 2 < y)
 
+    def stack_items(self) -> List[dict]:
+        """Everything stacked from top to bottom (1.4.9): tiers, blot panels and number rows,
+        each {kind, id, y0, y1} (id: tier index, panel row, number row index)."""
+        lay = self.layout_ or {}
+        items = [{"kind": "tier", "id": t["ti"], "y0": t["y0"], "y1": t["y1"]} for t in lay.get("tiers", [])]
+        items += [{"kind": "panel", "id": p["row"], "y0": p["y"], "y1": p["y"] + p["h"]} for p in lay.get("panels", [])]
+        items += [{"kind": "num", "id": n["idx"], "y0": n["y0"], "y1": n["y1"]} for n in lay.get("nums", [])]
+        return sorted(items, key=lambda it: it["y0"])
+
+    def stack_drop_index(self, y) -> Optional[int]:
+        items = self.stack_items()
+        if not items:
+            return None
+        return sum(1 for it in items if (it["y0"] + it["y1"]) / 2 < y)
+
+    def stack_drop_y(self, n) -> float:
+        items = self.stack_items()
+        if n <= 0:
+            return items[0]["y0"] - 0.01
+        if n >= len(items):
+            return items[-1]["y1"] + 0.01
+        return (items[n - 1]["y1"] + items[n]["y0"]) / 2
+
+    def stack_index(self, kind, ident) -> Optional[int]:
+        return next((i for i, it in enumerate(self.stack_items()) if it["kind"] == kind and it["id"] == ident), None)
+
+    def bar_lanes(self, b):
+        p = self.pitch()
+        return self.nearest_lane(b["xa"] + 0.42 * p), self.nearest_lane(b["xb"] - 0.42 * p)
+
+    def bar_target(self, d, now):
+        """Where a dragged group bar would go: {"to": ("same",) | ("tier", ti) | ("new", n), "shift", "ok"}."""
+        b = next((b for b in self.layout_.get("bars", []) if b["ti"] == d["ti"] and b["gi"] == d["gi"]), None)
+        if b is None:
+            return None
+        first, last = self.bar_lanes(b)
+        n = len(self.lane_xs())
+        if first is None or last is None:
+            return None
+        shift = int(round((now[0] - d["start"][0]) / max(self.pitch(), 1e-6)))
+        shift = max(-first, min(n - 1 - last, shift))
+        lo, hi = first + shift, last + shift
+        k, _, _ = self._k()
+        y = now[1]
+        if abs(y - d["start"][1]) * k < 6:  # mostly sideways: the bar stays in its tier
+            return {"to": ("same",), "shift": shift, "ok": True, "lanes": (lo, hi)}
+        for t in self.tiers():
+            if not t["y0"] <= y <= t["y1"]:
+                continue
+            f = (y - t["y0"]) / max(t["y1"] - t["y0"], 1e-6)
+            if t["kind"] == "groups" and 0.25 <= f <= 0.75:  # the middle of a group tier: into it
+                if t["ti"] == d["ti"]:
+                    return {"to": ("same",), "shift": shift, "ok": True, "lanes": (lo, hi)}
+                ok = True
+                for o in self.layout_.get("bars", []):
+                    if o["ti"] == t["ti"]:
+                        a_, b_ = self.bar_lanes(o)
+                        if a_ is not None and b_ is not None and not (b_ < lo or a_ > hi):
+                            ok = False
+                return {"to": ("tier", t["ti"]), "shift": shift, "ok": ok, "lanes": (lo, hi)}
+            i = self.stack_index("tier", t["ti"])  # its upper / lower edge: a new tier there
+            if i is not None:
+                return {"to": ("new", i + (0 if f < 0.5 else 1)), "shift": shift, "ok": True, "lanes": (lo, hi)}
+        ni = self.stack_drop_index(y)
+        if ni is None:
+            return None
+        return {"to": ("new", ni), "shift": shift, "ok": True, "lanes": (lo, hi)}
+
     def lane_at(self, x_in) -> Optional[int]:
         xs = self.lane_xs()
         best = None
@@ -511,14 +582,15 @@ class PreviewLabel(QtWidgets.QLabel):
                     best = (area, t)
         return best[1] if best else None
 
-    def hit_bar(self, pos):
+    def hit_bar(self, pos, tight=False):
         p = self.to_in(pos)
         if p is None:
             return None
         k, _, _ = self._k()
         x, y = p
+        tol = 3.5 if tight else 5
         for b in self.layout_.get("bars", []):
-            if b["xa"] - 3 / k <= x <= b["xb"] + 3 / k and abs(y - b["y"]) <= 5 / k:
+            if b["xa"] - 3 / k <= x <= b["xb"] + 3 / k and abs(y - b["y"]) <= tol / k:
                 return b
         return None
 
@@ -831,7 +903,10 @@ class PreviewLabel(QtWidgets.QLabel):
             self.setCursor(cur)
         else:
             obj = self.hit_object(pos)
-            self.setCursor(Qt.SizeAllCursor if obj and obj["kind"] == "text" else Qt.ArrowCursor)
+            if self.hit_bar(pos, tight=True):
+                self.setCursor(Qt.OpenHandCursor)  # 1.4.9: a group bar is picked up by its line
+            else:
+                self.setCursor(Qt.SizeAllCursor if obj and obj["kind"] == "text" else Qt.ArrowCursor)
             rects = self._selected_rects(obj) if obj else []
             hov = rects[0] if rects else None
             if hov != self.hover:
@@ -880,6 +955,12 @@ class PreviewLabel(QtWidgets.QLabel):
             else:
                 self.select({"kind": "cells", "ti": ti, "lanes": [li], "anchor": li})
             self.drag = {"type": "cells", "ti": ti, "anchor": li, "start": start}
+            self.cur = pos
+            return
+        b = self.hit_bar(pos, tight=True)  # 1.4.9: right on a group bar's line: drag the bar, not its text
+        if b:
+            self.select({"kind": "text", "key": f"group:{b['ti']}:{b['gi']}"})
+            self.drag = {"type": "bar_move", "ti": b["ti"], "gi": b["gi"], "start": start}
             self.cur = pos
             return
         t = self.hit_text(pos)
@@ -945,6 +1026,10 @@ class PreviewLabel(QtWidgets.QLabel):
                     self.selected = {"kind": "cells", "ti": self._lane_tier_for_panels(),
                                      "lanes": list(range(min(a, b), max(a, b) + 1)), "anchor": a}
                     self._place_overlays()
+        elif d["type"] == "bar_move":
+            d["target"] = self.bar_target(d, now)
+            self.setCursor(Qt.ClosedHandCursor)
+            self.minibar.hide()
         elif d["type"] == "move":
             self._snap_x = None
             if len(d["keys"]) == 1:
@@ -1024,26 +1109,23 @@ class PreviewLabel(QtWidgets.QLabel):
                     last = max(li, first)
                 self.groupResized.emit(d["ti"], d["gi"], first, last)
         elif typ == "bar_move":
-            b = next((b for b in self.layout_.get("bars", []) if b["ti"] == d["ti"] and b["gi"] == d["gi"]), None)
-            if b is not None:
-                shift = int(round(dx / max(self.pitch(), 1e-6)))
-                first = self.nearest_lane(b["xa"] + 0.42 * self.pitch())
-                last = self.nearest_lane(b["xb"] - 0.42 * self.pitch())
-                n = len(self.lane_xs())
-                if shift and first is not None and last is not None:
-                    shift = max(-first, min(n - 1 - last, shift))
-                    if shift:
-                        self.groupResized.emit(d["ti"], d["gi"], first + shift, last + shift)
+            tg = self.bar_target(d, end)
+            if tg is None:
+                return
+            if tg["to"][0] == "same":
+                b = next((b for b in self.layout_.get("bars", []) if b["ti"] == d["ti"] and b["gi"] == d["gi"]), None)
+                if b is not None and tg["shift"]:
+                    self.groupResized.emit(d["ti"], d["gi"], *tg["lanes"])
+            elif tg["ok"]:
+                self.barMoved.emit(d["ti"], d["gi"], tg["to"], tg["shift"])
         elif typ == "pgrip" or (typ == "panel" and d.get("vmove")):
-            n = self._panel_drop_index(end[1])
+            n = self.stack_drop_index(end[1])
             if n is not None:
-                self.panelMoved.emit(d["row"], n)
+                self.stackMoved.emit("panel", d["row"], n)
         elif typ == "grip":
-            n = self._tier_drop_index(end[1])
+            n = self.stack_drop_index(end[1])
             if n is not None:
-                to = n if n <= d["ti"] else n - 1  # insertion point -> new index
-                if to != d["ti"]:
-                    self.tierMoved.emit(d["ti"], to)
+                self.stackMoved.emit("tier", d["ti"], n)
         elif typ == "band":
             x0, x1 = sorted((d["start"][0], end[0]))
             y0, y1 = sorted((d["start"][1], end[1]))
@@ -1098,15 +1180,21 @@ class PreviewLabel(QtWidgets.QLabel):
             self.setCursor(Qt.OpenHandCursor)
             return
         if key == Qt.Key_Escape:
+            if self.drag:  # cancel a drag
+                self.drag, self.cur = None, None
+                self.unsetCursor()
+                self.update()
+                return
             self.select(None)
             self.objectSelected.emit({})
             return
         cmd = bool(mods & Qt.ControlModifier)
         if cmd and key in (Qt.Key_Up, Qt.Key_Down) and sel.get("kind") in ("tier", "cells"):
-            ti = sel["ti"]
-            to = ti - 1 if key == Qt.Key_Up else ti + 1
-            if 0 <= to < len(self.tiers()):
-                self.tierMoved.emit(ti, to)
+            i = self.stack_index("tier", sel["ti"])  # one step up/down the whole stack (1.4.9)
+            if i is not None:
+                n = i - 1 if key == Qt.Key_Up else i + 2
+                if 0 <= n <= len(self.stack_items()):
+                    self.stackMoved.emit("tier", sel["ti"], n)
             return
         if cmd and key in (Qt.Key_B, Qt.Key_I, Qt.Key_D, Qt.Key_G, Qt.Key_Plus, Qt.Key_Equal, Qt.Key_Minus):
             act = {Qt.Key_B: "bold", Qt.Key_I: "italic", Qt.Key_D: "dup", Qt.Key_G: "group", Qt.Key_Plus: "bigger",
@@ -1194,6 +1282,67 @@ class PreviewLabel(QtWidgets.QLabel):
             qp.drawRoundedRect(r, 1.5, 1.5)
         qp.setBrush(Qt.NoBrush)
 
+    def _lanes_span(self):
+        xs = [x for x in self.lane_xs() if np.isfinite(x)]
+        return (min(xs) - self.pitch() / 2, max(xs) + self.pitch() / 2) if xs else (0.0, 1.0)
+
+    def _paint_stack_drop(self, qp, y_in):
+        """The blue line where a dragged tier / blot / bar would land."""
+        n = self.stack_drop_index(y_in)
+        if n is None:
+            return None
+        k, ox, oy = self._k()
+        y = oy + self.stack_drop_y(n) * k
+        x0, x1 = self._lanes_span()
+        x0, x1 = ox + x0 * k, ox + x1 * k
+        qp.setPen(QtGui.QPen(self.BLUE, 2))
+        qp.drawLine(QtCore.QPointF(x0, y), QtCore.QPointF(x1, y))
+        self._handle(qp, QtCore.QPointF(x0, y), round_=True)
+        self._handle(qp, QtCore.QPointF(x1, y), round_=True)
+        return y
+
+    def _paint_bar_drag(self, qp, d, tg):
+        k, ox, oy = self._k()
+        b = next((b for b in self.layout_.get("bars", []) if b["ti"] == d["ti"] and b["gi"] == d["gi"]), None)
+        me = self.tier(d["ti"])
+        if b is None or me is None:
+            return
+        red = QtGui.QColor("#d63a2f")
+        # the bar where it was: faded
+        src = self.to_screen((b["xa"] - 0.01, me["y0"], b["xb"] - b["xa"] + 0.02, me["y1"] - me["y0"]))
+        qp.fillRect(src, QtGui.QColor(255, 255, 255, 190))
+        self._outline(qp, src, QtGui.QColor(0, 0, 0, 90), 1, Qt.DotLine, radius=3)
+        lo, hi = tg["lanes"]
+        xs, p = self.lane_xs(), self.pitch()
+        xa, xb = ox + (xs[lo] - 0.42 * p) * k, ox + (xs[hi] + 0.42 * p) * k
+        col = self.BLUE if tg["ok"] else red
+        kind = tg["to"][0]
+        if kind in ("same", "tier"):
+            t = me if kind == "same" else self.tier(tg["to"][1])
+            if t is None:
+                return
+            if kind == "tier":
+                fill = QtGui.QColor(col)
+                fill.setAlpha(30)
+                self._outline(qp, self.to_screen(self.tier_rect(t["ti"])), col, 1.5, fill=fill, radius=3)
+            y = oy + ((t["y0"] + 0.035) if t.get("down") else (t["y1"] - 0.035)) * k
+        else:
+            y = self._paint_stack_drop(qp, self.stack_drop_y(tg["to"][1]))
+            if y is None:
+                return
+            y += 3
+        qp.setPen(QtGui.QPen(col, 3))
+        qp.drawLine(QtCore.QPointF(xa, y), QtCore.QPointF(xb, y))
+        txt = next((t_["text"] for t_ in self.texts() if t_["key"] == f"group:{d['ti']}:{d['gi']}"), "")
+        if txt:
+            f = QtGui.QFont(self.font())
+            f.setBold(True)
+            qp.setFont(f)
+            qp.setPen(col)
+            qp.drawText(QtCore.QRectF(xa, y - 20, xb - xa, 18), Qt.AlignHCenter | Qt.AlignBottom, txt)
+        box = QtCore.QRectF(xa - 4, y - 22, xb - xa + 8, 27)
+        self._outline(qp, box, col, 1.2, Qt.DashLine, radius=3)
+
     def paintEvent(self, e):
         # 1.4.5: an error while painting left the painter open and Qt crashed (the app quit);
         # now the error is printed and the painters are closed when the frame goes
@@ -1236,6 +1385,16 @@ class PreviewLabel(QtWidgets.QLabel):
                     r = self.cell_rect(t["ti"], li)
                     if r:
                         self._outline(qp, self.to_screen(r), faint, 1, Qt.DotLine, radius=1)
+        # 1.4.9: an empty group tier, a dashed box to drop bars into (screen only, never exported)
+        for t in self.tiers():
+            if t.get("empty"):
+                r = self.to_screen(self.tier_rect(t["ti"])).adjusted(2, 2, -2, -2)
+                self._outline(qp, r, QtGui.QColor(0, 0, 0, 90), 1, Qt.DashLine, radius=3)
+                f = QtGui.QFont(self.font())
+                f.setPixelSize(max(9, min(12, int(r.height() * 0.6))))
+                qp.setFont(f)
+                qp.setPen(QtGui.QColor(0, 0, 0, 120))
+                qp.drawText(r, Qt.AlignCenter, _t("빈 그룹 층 · 막대를 여기로 끌어 놓으세요"))
         # tier grips (⋮⋮) in the paper margin
         for t in self.tiers():
             g = self.grip_rect_screen(t["ti"])
@@ -1340,43 +1499,24 @@ class PreviewLabel(QtWidgets.QLabel):
                     qp.setPen(QtGui.QPen(self.PINK, 1))
                     x = ox + self._snap_x[0] * k
                     qp.drawLine(QtCore.QPointF(x, oy - self.PAPER_PAD + 4), QtCore.QPointF(x, oy + self.pixmap().height() + self.PAPER_PAD - 4))
-            elif d["type"] in ("bar_end", "bar_move") and now is not None:
+            elif d["type"] == "bar_end" and now is not None:
                 qp.setPen(QtGui.QPen(orange, 2))
                 qp.drawLine(self.cur.x(), 0, self.cur.x(), self.height())
+            elif d["type"] == "bar_move" and now is not None and d.get("target"):
+                self._paint_bar_drag(qp, d, d["target"])
             elif (d["type"] == "pgrip" or (d["type"] == "panel" and d.get("vmove"))) and now is not None:
-                to = self._panel_drop_index(now[1])
-                ps = self.movable_panels()
-                pw = self.layout_.get("panel_w", 0)
-                if ps and to is not None:
-                    if 0 < to < len(ps):
-                        y = (ps[to - 1]["y"] + ps[to - 1]["h"] + ps[to]["y"]) / 2
-                    elif to == 0:
-                        y = ps[0]["y"]
-                    else:
-                        y = ps[-1]["y"] + ps[-1]["h"]
-                    x0, x1 = ox + ps[0]["x_blot"] * k, ox + (ps[0]["x_blot"] + pw) * k
-                    qp.setPen(QtGui.QPen(self.BLUE, 2))
-                    qp.drawLine(QtCore.QPointF(x0, oy + y * k), QtCore.QPointF(x1, oy + y * k))
-                    self._handle(qp, QtCore.QPointF(x0, oy + y * k), round_=True)
-                    pn = next((p for p in ps if p["row"] == d.get("row")), None)
-                    if pn is not None:
-                        ghost = self.to_screen((pn["x_blot"], pn["y"], pw, pn["h"])).translated(0, self.cur.y() - self._press.y())
-                        self._outline(qp, ghost, self.BLUE, 1.5, fill=QtGui.QColor(255, 255, 255, 140), radius=2)
+                pn = next((p for p in self.layout_.get("panels", []) if p["row"] == d.get("row")), None)
+                self._paint_stack_drop(qp, now[1])
+                if pn is not None:
+                    pw = self.layout_.get("panel_w", 0)
+                    ghost = self.to_screen((pn["x_blot"], pn["y"], pw, pn["h"])).translated(0, self.cur.y() - self._press.y())
+                    self._outline(qp, ghost, self.BLUE, 1.5, fill=QtGui.QColor(255, 255, 255, 140), radius=2)
             elif d["type"] == "grip" and now is not None:
-                to = self._tier_drop_index(now[1])
-                ts = self.tiers()
-                if ts and to is not None:
-                    y = ts[to]["y0"] if to < len(ts) else ts[-1]["y1"]
-                    xs = [x for x in self.lane_xs() if np.isfinite(x)]
-                    x0 = ox + (min(xs) - self.pitch() / 2) * k if xs else ox
-                    x1 = ox + (max(xs) + self.pitch() / 2) * k if xs else ox + self.pixmap().width()
-                    qp.setPen(QtGui.QPen(self.BLUE, 2))
-                    qp.drawLine(QtCore.QPointF(x0, oy + y * k), QtCore.QPointF(x1, oy + y * k))
-                    self._handle(qp, QtCore.QPointF(x0, oy + y * k), round_=True)
-                    tr = self.tier_rect(d["ti"])
-                    if tr:
-                        ghost = self.to_screen(tr).translated(0, self.cur.y() - self._press.y())
-                        self._outline(qp, ghost, self.BLUE, 1.5, fill=QtGui.QColor(255, 255, 255, 170), radius=3)
+                self._paint_stack_drop(qp, now[1])
+                tr = self.tier_rect(d["ti"])
+                if tr:
+                    ghost = self.to_screen(tr).translated(0, self.cur.y() - self._press.y())
+                    self._outline(qp, ghost, self.BLUE, 1.5, fill=QtGui.QColor(255, 255, 255, 170), radius=3)
         qp.end()
 
 
@@ -1431,26 +1571,40 @@ class FigureEditor(QtWidgets.QWidget):
         self.blot_lay.setContentsMargins(0, 0, 0, 0)
         self.blot_lay.setSpacing(2)
         sl.addWidget(self.blot_box)
-        sl.addSpacing(6)
-        sl.addWidget(_ctl.section(_t("추가")))
-        self.add_list = _ctl.SideList()
-        self.ADD_ROWS = [("lanes", _t("이름 층 (위에 한 줄)")), ("groups", _t("그룹 막대")), ("cond", _t("조건 글자")),
+        # 1.5.7: 그림 안의 것 and 추가 live in their own box under the inspector (see below)
+        self.ADD_ROWS = [("lanes", _t("이름 층 (위에 한 줄)")), ("groups", _t("그룹 막대")), ("gtier", _t("그룹 층 (빈 층)")), ("cond", _t("조건 글자")),
                          ("kda", _t("마커 kDa 눈금")), ("number", _t("정량 숫자 줄")), ("image", _t("이미지 (끌어다 놓기)"))]
-        self.add_list.set_rows([(t, "") for _, t in self.ADD_ROWS])
-        self.add_list.itemClicked.connect(lambda it: (self.add_from_list(self.ADD_ROWS[self.add_list.row(it)][0]),
-                                                      self.add_list.clearSelection()))
-        sl.addWidget(self.add_list)
-        sl.addSpacing(10)
-        self.obj_title = _ctl.section(_t("그림 안의 것"))
-        sl.addWidget(self.obj_title)
+        self.add_btn = QtWidgets.QToolButton()
+        self.add_btn.setText("+")
+        self.add_btn.setObjectName("figAddButton")
+        self.add_btn.setToolTip(_t("추가"))
+        self.add_btn.setStyleSheet("QToolButton#figAddButton { font-size: 17px; font-weight: 600; border: none; border-radius: 11px;"
+                                   " min-width: 22px; min-height: 22px; max-width: 22px; max-height: 22px; padding: 0 0 2px 0;"
+                                   " background: rgba(127,127,127,0.16); }"
+                                   " QToolButton#figAddButton:hover { background: rgba(127,127,127,0.28); }")
+        self.add_menu = QtWidgets.QMenu(self.add_btn)
+        t_ = self.add_menu.addAction(_t("추가"))
+        t_.setEnabled(False)
+        for key, text in self.ADD_ROWS:
+            self.add_menu.addAction(text, lambda key=key: self.add_from_list(key))
+            if key == "lanes":  # shown only while the lane names are out of the figure
+                self.add_lanes_back = self.add_menu.addAction(_t("레인 이름 층 (뺀 것 다시 넣기)"),
+                                                              lambda: self.add_from_list("lanes_back"))
+        self.add_menu.aboutToShow.connect(lambda: self.add_lanes_back.setVisible(
+            any(t.get("auto") and t.get("off") for t in self.s.get("tiers", []))))
+        self.add_btn.clicked.connect(lambda: self.add_menu.exec(
+            self.add_btn.mapToGlobal(QtCore.QPoint(self.add_btn.width() - self.add_menu.sizeHint().width(), self.add_btn.height() + 2))))
+        self.obj_title = QtWidgets.QLabel(_t("그림 안의 것"))
+        self.obj_title.setStyleSheet("font-weight: 700;")
         self.obj_list = _ctl.SideList()
         self.obj_list.itemClicked.connect(lambda it: self.select_from_list(self.obj_list.row(it)))
+        self.obj_list.setContextMenuPolicy(Qt.CustomContextMenu)  # right-click: take it out of the figure
+        self.obj_list.customContextMenuRequested.connect(self.objects_menu)
         # drag a panel row to change the order of the panels (여러 블롯: 끌어서 순서)
         self.obj_list.setDragDropMode(QtWidgets.QAbstractItemView.InternalMove)
         self.obj_list.setDefaultDropAction(Qt.MoveAction)
         self.obj_list.model().rowsMoved.connect(lambda *_: QtCore.QTimer.singleShot(0, self._on_objects_moved))
         self._objects: List[tuple] = []
-        sl.addWidget(self.obj_list)
         sl.addStretch(1)
         sl.addWidget(_ctl.hint(_t("저장: 창 위 '내보내기' 또는 파일 › 내보내기… (⌘E)")))
         scroll = self._scrolled(side)
@@ -1460,19 +1614,21 @@ class FigureEditor(QtWidgets.QWidget):
         # the tables that list every tier, kDa mark and number row stay under 그림 전체
         whole = QtWidgets.QWidget()
         wl = QtWidgets.QVBoxLayout(whole)
-        wl.addWidget(self._build_layout())
-        wl.addWidget(self._build_panels())
+        # 1.5.7: 그림 전체 holds only what applies to every object; what belongs to one object is
+        # edited when that object is selected. The old cards are still built (they keep the settings
+        # in step) but live in a hidden holder.
+        self._unused = QtWidgets.QWidget(self)
+        self._unused.hide()
+        ul = QtWidgets.QVBoxLayout(self._unused)
+        ul.addWidget(self._build_layout())
+        ul.addWidget(self._build_panels())
         wl.addWidget(self._build_style())
         wl.addWidget(self._build_fonts())
-        tables = QtWidgets.QWidget()
-        tl = QtWidgets.QVBoxLayout(tables)
-        tl.setContentsMargins(0, 0, 0, 0)
-        tl.addWidget(self._build_tiers())
-        tl.addWidget(self._build_ladder())
-        tl.addWidget(self._build_numbers())
-        wl.addWidget(self.ladder_display)
+        ul.addWidget(self._build_tiers())
+        ul.addWidget(self._build_ladder())
+        ul.addWidget(self._build_numbers())
+        ul.addWidget(self.ladder_display)
         wl.addWidget(self._build_contrast())
-        wl.addWidget(_ctl.Collapsible(_t("표로 고치기 (층 · 마커 · 숫자 줄)"), tables))
         wl.addStretch(1)
 
         self.preview = PreviewLabel()
@@ -1483,12 +1639,14 @@ class FigureEditor(QtWidgets.QWidget):
         self.preview.contextRequested.connect(self.on_context_menu)
         self.preview.filesDropped.connect(self.on_files_dropped)
         self.preview.objectSelected.connect(lambda sel: self.on_object_selected(sel or None))
-        self.preview.textCommitted.connect(self.on_text_committed)
+        # queued: the big re-render runs after the inline editor has closed, not inside its key press
+        # (1.6.2: a crash in Qt's macOS repaint right after renaming a lane)
+        self.preview.textCommitted.connect(self.on_text_committed, Qt.QueuedConnection)
         self.preview.textResized.connect(self.on_text_resized)
         self.preview.textRotated.connect(lambda key, a: self.apply_style({"kind": "text", "key": key}, rot=a))
         self.preview.groupResized.connect(self.on_group_resized)
-        self.preview.tierMoved.connect(self.move_tier_to)
-        self.preview.panelMoved.connect(self.move_panel_to)
+        self.preview.stackMoved.connect(self.on_stack_moved)
+        self.preview.barMoved.connect(self.on_bar_moved)
         self.preview.keyAction.connect(self.on_key_action)
         self.preview.toolAction.connect(self.on_tool_action)
         self.preview.text_getter = self.sel_text
@@ -1512,7 +1670,7 @@ class FigureEditor(QtWidgets.QWidget):
         foot = QtWidgets.QHBoxLayout()
         foot.addWidget(self.size_label)
         foot.addStretch(1)
-        self.foot_msg = QtWidgets.QLabel()  # messages of this window (no status line under the boxes)
+        self.foot_msg = _controls_elide()  # messages of this window (no status line under the boxes); long ones end in …
         self.foot_msg.setStyleSheet("font-size: 11px;")
         foot.addWidget(self.foot_msg)
         pl.addLayout(foot)
@@ -1573,17 +1731,19 @@ class FigureEditor(QtWidgets.QWidget):
 
         from .ui.hig_widgets import ChipTabs
 
-        self.props_tabs = ChipTabs()  # 선택한 대상 | 그림 전체 as chips (mockup)
+        self.props_tabs = ChipTabs()  # page 0: the selected object · page 1: 그림 전체 (1.5.7: no chips, follows the selection)
         self.props_tabs.addTab(self._build_props(), _t("선택한 대상"))
         self.props_tabs.addTab(self._scrolled(whole), _t("그림 전체"))
         for i in range(self.props_tabs.count()):
             self.props_tabs.set_fixed(self.props_tabs.widget(i))
         _theme.unify(whole)
+        fit_inspector(whole)  # 1.5.3: nothing wider than the fixed inspector box
         insp_body = QtWidgets.QWidget()
         il = QtWidgets.QVBoxLayout(insp_body)
         il.setContentsMargins(0, 0, 0, 0)
         il.setSpacing(10)
-        il.addWidget(self.props_tabs.chips)
+        self.props_tabs.chips.hide()
+        self.props_tabs.setCurrentIndex(1)
         il.addWidget(self.props_tabs, 1)
         from .ui.hig_widgets import PaneSplitter
 
@@ -1596,8 +1756,30 @@ class FigureEditor(QtWidgets.QWidget):
             lay.addWidget(w)
             return box
 
-        insp = boxed(insp_body, "hig_inspector", (12, 12, 4, 10))
-        insp.setFixedWidth(_theme.INSPECTOR_W)
+        insp_box = boxed(insp_body, "hig_inspector", (12, 12, 4, 10))
+        # 1.5.7: 그림 안의 것 in its own box under the inspector, with [+] for new things
+        objs = QtWidgets.QWidget()
+        ol = QtWidgets.QVBoxLayout(objs)
+        ol.setContentsMargins(0, 0, 0, 0)
+        ol.setSpacing(4)
+        oh = QtWidgets.QHBoxLayout()
+        oh.addWidget(self.obj_title, 1)
+        oh.addWidget(self.add_btn)
+        ol.addLayout(oh)
+        self.obj_list.setMinimumHeight(120)
+        ol.addWidget(self.obj_list, 1)
+        self.obj_box = boxed(objs, "hig_inspector", (12, 10, 8, 10))
+        insp = QtWidgets.QSplitter(Qt.Vertical)  # the line between the two boxes can be dragged
+        insp.setObjectName("figInspectorColumn")
+        insp.setHandleWidth(10)
+        insp.setChildrenCollapsible(False)
+        insp.addWidget(insp_box)
+        insp.addWidget(self.obj_box)
+        insp.setStretchFactor(0, 3)
+        insp.setStretchFactor(1, 2)
+        insp.setSizes([560, 300])
+        insp.setStyleSheet("QSplitter#figInspectorColumn::handle { background: transparent; }")
+        insp.setFixedWidth(_theme.FIGURE_INSPECTOR_W)  # 1.5.3: fitted to the widest page, then fixed
         split = PaneSplitter()  # sidebar on the window's floor | preview box | properties box
         split.addWidget(scroll)
         split.addWidget(boxed(center, "hig_content", (20, 14, 20, 12)))
@@ -1624,24 +1806,32 @@ class FigureEditor(QtWidgets.QWidget):
         self.foot_msg.setText(f"● {msg}" if msg else "")
         self.foot_msg.setToolTip(msg)
 
+    def fig_analysis(self, d=None):
+        """The analysis the Figure draws for image ``d`` (1.5.7: lines alone are enough)."""
+        d = d if d is not None else self.doc
+        if d is None or d.raw is None:
+            return d.analysis if d is not None else core.Analysis()
+        return core.figure_analysis(d.analysis, d.raw.shape)
+
     def set_doc(self, doc):
         """Show the figure of ``doc`` (the image of the main window)."""
         self.doc = doc
         self.dirty = False
-        if doc is None or doc.raw is None or not doc.analysis.bands:
+        if doc is None or doc.raw is None or not self.fig_analysis(doc).bands:
             self.stack.setCurrentIndex(0)
             return
         if doc.figure is None:
-            doc.figure = figure.apply_mode_defaults(figure.default_settings(), doc.analysis, doc.mode)
+            doc.figure = figure.apply_mode_defaults(figure.default_settings(), self.fig_analysis(doc), doc.mode)
         self.s = doc.figure
-        figure.sync_settings(self.s, doc.analysis, doc.raw.shape)
+        figure.sync_settings(self.s, self.fig_analysis(doc), doc.raw.shape)
         if self.s.get("marker_path") and os.path.exists(self.s["marker_path"]) and doc.marker is None:
             self._load_marker(self.s["marker_path"], quiet=True)
         self.stack.setCurrentIndex(1)
         self.load_from_settings()
         if getattr(self, "_props_doc", None) is not doc:
             self._props_doc = doc
-            self.preview.select({"kind": "blot"})  # the inspector starts with the blot's cards
+            self.preview.select(None)  # 1.5.7: the inspector starts with 그림 전체
+            self.on_object_selected(None)
 
     # ------------------------------------------------------------ building blocks
     @staticmethod
@@ -1682,7 +1872,7 @@ class FigureEditor(QtWidgets.QWidget):
             gv.addRow(lab, hb)
         b = QtWidgets.QPushButton(_t("범위 자동"))
         b.setToolTip(_t("모든 밴드를 감싸는 범위로 되돌립니다"))
-        b.clicked.connect(lambda: (self.s.__setitem__("gel_crop", None), self.load_from_settings()))
+        b.clicked.connect(lambda: (self.s.__setitem__("gel_box", None), self.load_from_settings()))
         gv.addRow(b)
         f.addRow(_t("겔 범위 (px)"), self.gel_crop_row)
         self.w_gel_label = QtWidgets.QLineEdit()
@@ -1706,7 +1896,7 @@ class FigureEditor(QtWidgets.QWidget):
             return
         x0, y0, x1, y1 = (int(v) for v in vals)
         if x1 - x0 >= 4 and y1 - y0 >= 4:
-            self.s["gel_crop"] = [x0, y0, x1, y1]
+            self.s["gel_box"] = [x0, y0, x1, y1]
             self.refresh_reference()
             self.schedule()
 
@@ -1715,7 +1905,17 @@ class FigureEditor(QtWidgets.QWidget):
         l = QtWidgets.QVBoxLayout(g)
         self.panel_table = QtWidgets.QTableWidget(0, 4)
         self.panel_table.setHorizontalHeaderLabels([_t("표시"), _t("라벨"), _t("위 여백"), _t("아래 여백")])
-        self.panel_table.horizontalHeader().setSectionResizeMode(1, QtWidgets.QHeaderView.Stretch)
+        ph = self.panel_table.horizontalHeader()
+        ph.setSectionResizeMode(0, QtWidgets.QHeaderView.ResizeToContents)
+        ph.setSectionResizeMode(1, QtWidgets.QHeaderView.Stretch)
+        for col, short, full in ((2, _t("위쪽"), _t("위 여백")), (3, _t("아래쪽"), _t("아래 여백"))):
+            ph.setSectionResizeMode(col, QtWidgets.QHeaderView.Fixed)  # 1.5.3: the label column takes the spare width
+            self.panel_table.setColumnWidth(col, 72)
+            hi = self.panel_table.horizontalHeaderItem(col)
+            hi.setText(short)
+            hi.setToolTip(full)
+        self.panel_table.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.panel_table.setSizePolicy(QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Preferred)
         self.panel_table.verticalHeader().setVisible(False)
         self.panel_table.setMaximumHeight(170)
         self.panel_table.itemChanged.connect(self.on_panel_item)
@@ -1723,16 +1923,16 @@ class FigureEditor(QtWidgets.QWidget):
         return g
 
     def _build_style(self):
-        g = self._group(_t("모양"))
+        g = self._group(_t("모양 (그림 전체 공통)"))
         f = QtWidgets.QFormLayout(g)
         self.w_width = _spin(1.0, 12.0, 3.2, 0.1, 2, " in")
         self.w_width.setToolTip(_t("블롯 패널의 가로 길이 (인치). 전체 그림은 라벨만큼 더 넓습니다."))
-        f.addRow(_t("패널 폭"), self.w_width)
+        self._keep(self.w_width)  # 1.5.7: on the blot's page (너비)
         self.w_font = QtWidgets.QComboBox()
         self.w_font.addItems(FONTS)
         self.w_font.setEditable(True)
         f.addRow(_t("글꼴"), self.w_font)
-        self.w_bold = QtWidgets.QCheckBox(_t("IB 라벨 굵게"))
+        self.w_bold = _controls_wrap(_t("IB 라벨 굵게"))
         f.addRow(self.w_bold)
         self.w_gap = _spin(0.0, 1.0, 0.06, 0.01, 2, " in")
         f.addRow(_t("패널 간격"), self.w_gap)
@@ -1741,10 +1941,9 @@ class FigureEditor(QtWidgets.QWidget):
         self.w_mr = _spin(-500, 2000, 8, 1, None, " px")
         for w_ in (self.w_ml, self.w_mr):
             w_.setToolTip(_t("바깥쪽 레인 박스 밖으로 더 보여줄 블롯 픽셀 (음수 = 안쪽으로 자름). 모든 패널에 같이 적용"))
-        f.addRow(_t("왼쪽 여백"), self.w_ml)  # one value a row: the inspector stays one column wide
-        f.addRow(_t("오른쪽 여백"), self.w_mr)
         self.w_frame = _spin(0.0, 3.0, 0.8, 0.1, 1, " pt")
-        f.addRow(_t("테두리 두께"), self.w_frame)
+        for w_ in (self.w_ml, self.w_mr, self.w_frame):  # 1.5.7: on the blot's page
+            self._keep(w_)
         self.w_dpi = _spin(150, 2400, 600, 50, None, " dpi")
         self.w_dpi.setToolTip(_t("파일 → 'Figure 그림 저장'의 해상도"))
         self.w_dpi.valueChanged.connect(lambda v: self.set("export_dpi", int(v)))
@@ -1756,25 +1955,19 @@ class FigureEditor(QtWidgets.QWidget):
         self.w_bold.toggled.connect(lambda on: self.set("label_bold", on))
         return g
 
+    def _keep(self, w):
+        """A control that is no longer shown under 그림 전체 (1.5.7) but still kept in step."""
+        w.setParent(self._unused)
+
     def _build_contrast(self):
-        g = self._group(_t("표시 대비 (그림에만 적용, 정량과 무관)"))
+        g = self._group(_t("표시 (그림에만 적용, 정량과 무관)"))
         f = QtWidgets.QFormLayout(g)
-        self.w_lo = _spin(0.0, 50.0, 0.5, 0.5, 1, " %")
-        self.w_lo.setToolTip(_t("이 퍼센타일 이하는 흰색"))
-        f.addRow(_t("흰색 기준"), self.w_lo)
-        self.w_hi = _spin(50.0, 100.0, 99.8, 0.1, 2, " %")
-        self.w_hi.setToolTip(_t("이 퍼센타일 이상은 검은색 (낮추면 진해짐)"))
-        f.addRow(_t("검은색 기준"), self.w_hi)
-        self.w_gamma = _spin(0.2, 3.0, 1.0, 0.05, 2)
-        self.w_gamma.setToolTip(_t("1보다 작으면 흐린 밴드가 진해집니다"))
-        f.addRow(_t("감마"), self.w_gamma)
-        self.w_perpanel = QtWidgets.QCheckBox(_t("패널마다 따로 대비 맞춤"))
-        f.addRow(self.w_perpanel)
-        self.w_corr = QtWidgets.QCheckBox(_t("배경 제거한 이미지로 표시"))
+        lab = QtWidgets.QLabel(_t("밝기·대비는 블롯마다 고릅니다: 블롯을 우클릭하거나 블롯을 골라 바꾸세요 (처음엔 원본 그대로)."))
+        lab.setWordWrap(True)
+        theme.hint(lab)
+        f.addRow(lab)
+        self.w_corr = _controls_wrap(_t("배경 제거한 이미지로 표시"))
         f.addRow(self.w_corr)
-        for w, key in ((self.w_lo, "lo_pct"), (self.w_hi, "hi_pct"), (self.w_gamma, "gamma")):
-            w.valueChanged.connect(lambda v, key=key: self.set(key, v))
-        self.w_perpanel.toggled.connect(lambda on: self.set("per_panel", on))
         self.w_corr.toggled.connect(lambda on: self.set("use_corrected", on))
         return g
 
@@ -1792,7 +1985,7 @@ class FigureEditor(QtWidgets.QWidget):
         l.addLayout(hb)
         self.ladder_display = self._group(_t("마커 띠 · 크기 눈금 표시"))
         f = QtWidgets.QFormLayout(self.ladder_display)
-        self.w_strip = QtWidgets.QCheckBox(_t("마커 이미지 띠를 패널 왼쪽에 표시"))
+        self.w_strip = _controls_wrap(_t("마커 이미지 띠를 패널 왼쪽에 표시"))
         f.addRow(self.w_strip)
         hb = QtWidgets.QHBoxLayout()
         self.w_sx0 = _spin(0, 100000, 0, 1, None, " px")
@@ -1813,9 +2006,9 @@ class FigureEditor(QtWidgets.QWidget):
         self.w_sdy.setToolTip(_t("마커 사진이 블롯과 위아래로 어긋나 있을 때 마커 띠의 세로 위치를 보정합니다"))
         self.w_sdy.valueChanged.connect(lambda v: self.set("strip_dy", int(v)))
         f.addRow(_t("띠 세로 보정"), self.w_sdy)
-        self.w_minv = QtWidgets.QCheckBox(_t("마커 띠 반전 (어두운 ladder / 흰 배경)"))
+        self.w_minv = _controls_wrap(_t("마커 띠 반전 (어두운 ladder / 흰 배경)"))
         f.addRow(self.w_minv)
-        self.w_kda = QtWidgets.QCheckBox(_t("크기 눈금 표시 (kDa / bp)"))
+        self.w_kda = _controls_wrap(_t("크기 눈금 표시 (kDa / bp)"))
         f.addRow(self.w_kda)
         self.w_unit = QtWidgets.QComboBox()
         self.w_unit.addItems(["kDa", "bp"])
@@ -1865,15 +2058,14 @@ class FigureEditor(QtWidgets.QWidget):
         self._loading = True
         try:
             pairs = ((self.w_width, "width_in"), (self.w_gap, "panel_gap_in"),
-                     (self.w_frame, "frame_lw"), (self.w_lo, "lo_pct"),
-                     (self.w_hi, "hi_pct"), (self.w_gamma, "gamma"), (self.w_sx0, "strip_x0"), (self.w_sx1, "strip_x1"),
+                     (self.w_frame, "frame_lw"), (self.w_sx0, "strip_x0"), (self.w_sx1, "strip_x1"),
                      (self.w_sdy, "strip_dy"))
             for w, key in pairs:
                 w.setValue(s[key])
             for w_, key in ((self.w_ml, "margin_left_px"), (self.w_mr, "margin_right_px")):
                 w_.setValue(int(s["margin_px"] if s.get(key) is None else s[key]))
             self.w_font.setCurrentText(s["font"])
-            for w, key in ((self.w_bold, "label_bold"), (self.w_perpanel, "per_panel"), (self.w_corr, "use_corrected"),
+            for w, key in ((self.w_bold, "label_bold"), (self.w_corr, "use_corrected"),
                            (self.w_strip, "show_strip"), (self.w_minv, "marker_invert"), (self.w_kda, "show_kda")):
                 w.setChecked(bool(s[key]))
             self.w_dpi.setValue(int(s.get("export_dpi", 600)))
@@ -1882,8 +2074,8 @@ class FigureEditor(QtWidgets.QWidget):
             self.gel_crop_row.setEnabled(full)
             self.w_gel_label.setEnabled(full)
             self.w_gel_label.setText(s.get("gel_label", ""))
-            if self.doc is not None and self.doc.raw is not None and self.doc.analysis.bands:
-                crop = s.get("gel_crop") or figure.default_gel_crop(self.doc.analysis, self.doc.raw.shape)
+            if self.doc is not None and self.doc.raw is not None and self.fig_analysis().bands:
+                crop = s.get("gel_box") or figure.default_gel_crop(self.fig_analysis(), self.doc.raw.shape)
                 for sp, v in zip(self.w_gc, crop):
                     sp.setValue(int(v))
             self.w_unit.setCurrentText(s.get("unit", "kDa"))
@@ -1898,6 +2090,7 @@ class FigureEditor(QtWidgets.QWidget):
             self._update_marker_label()
         finally:
             self._loading = False
+        tip_choices(self.props_tabs.widget(1))  # a cut choice shows its whole text on hover
         self.refresh_reference()
         self.refresh_blots()
         self.refresh_objects()
@@ -1905,70 +2098,174 @@ class FigureEditor(QtWidgets.QWidget):
 
     # ---- sidebar lists (mockup 1.0.1): 추가 / 그림 안의 것
     def refresh_objects(self):
-        """그림 안의 것: the blot, its panels (with their source image when several images
-        are in the figure), tiers, kDa marks, number rows and the marker strip."""
+        """그림 안의 것 (1.4.9): one list in the figure's order from top to bottom — tiers (with their
+        group bars, which are only selected here), blots and number rows, each dragged by ⋮⋮ —
+        then the blot settings and the things beside the blots."""
         s = self.s
         objs = []
         full = s.get("layout") == "full"
         src = self.sources() if self.doc is not None else {}
         own_tag = src.get("__own__", {}).get("tag", "")
         multi = any(p.get("doc") for p in s.get("panels", []))
-        n_own = sum(1 for p in s.get("panels", []) if not p.get("doc"))
-        objs.append((_t("블롯 · {0}").format(own_tag) + (" (Full)" if full else ""), _t("패널 {0}").format(n_own) if not full else "",
-                     {"kind": "blot"}))
-        if not full:
-            for p in s.get("panels", []):
-                if p.get("doc"):
-                    tag = (src.get(p["doc"]) or {}).get("tag", _t("닫힘"))
-                else:
-                    tag = own_tag
-                if not p.get("show", True):
+        by_row = {p["row"]: p for p in s.get("panels", [])}
+        items = self.preview.stack_items() if self.preview.layout_ else []
+        if not items:  # nothing drawn yet: the tiers in their order
+            items = [{"kind": "tier", "id": ti} for ti, t in enumerate(s.get("tiers", [])) if not t.get("off")]
+        for it in items:
+            kind, ident = it["kind"], it["id"]
+            if kind == "tier":
+                if not 0 <= ident < len(s["tiers"]):
                     continue
-                objs.append((("" if multi else "   ") + (p.get("label") or p["row"]), tag if multi else "",
-                             {"kind": "panel", "row": p["row"]}))
-        for ti, t in enumerate(s.get("tiers", [])):  # ⋮⋮ rows: drag to change the order of the tiers
-            if t.get("kind") == "lanes":
-                if t.get("auto"):
-                    name = _t("레인 이름")
+                t = s["tiers"][ident]
+                if t.get("kind") == "lanes":
+                    name = _t("레인 이름") if t.get("auto") else _t("이름 층 · ") + (
+                        (t.get("condition") or "").strip() or " ".join(x for x in figure.tier_texts(s, t)[:4] if x))
+                    objs.append((f"⋮⋮ {name}"[:40], own_tag if multi and t.get("auto") else "", {"kind": "tier", "ti": ident}))
+                    if (t.get("condition") or "").strip():
+                        objs.append((f"      {t['condition'].strip().replace('|', ' ')}"[:40], _t("조건 글자"),
+                                     {"kind": "text", "key": f"cond:{ident}", "child": True}))
                 else:
-                    name = _t("이름 층 · ") + ((t.get("condition") or "").strip() or
-                                          " ".join(x for x in figure.tier_texts(s, t)[:4] if x))
-            else:
-                name = _t("그룹 막대 · ") + " · ".join(g.get("text", "") for g in t.get("groups", [])[:2])
-            objs.append((f"⋮⋮ {name}"[:40], own_tag if multi and t.get("auto") else "", {"kind": "tier", "ti": ti}))
+                    gs = t.get("groups", [])
+                    title = _t("그룹 층 {0}").format(ident + 1)
+                    if (t.get("condition") or "").strip():
+                        title += f" · {t['condition'].strip()}"
+                    objs.append((f"⋮⋮ {title}"[:40], _t("막대 {0}").format(len(gs)) if gs else _t("비어 있음"),
+                                 {"kind": "tier", "ti": ident}))
+                    for gi, g in enumerate(gs):
+                        objs.append((f"      ━ {str(g.get('text', '')).replace('|', ' ')}"[:40],
+                                     f"L{int(g['first']) + 1}–L{int(g['last']) + 1}",
+                                     {"kind": "text", "key": f"group:{ident}:{gi}", "child": True}))
+            elif kind == "panel":
+                p = by_row.get(ident)
+                if ident.startswith(figure.GEL_ROW):
+                    did = ident.split(":", 1)[1] if ":" in ident else ""
+                    tag = (src.get(did) or {}).get("tag", "") if did else own_tag
+                    label = _t("블롯 (Full)") + (f" · {tag}" if tag else "")
+                    objs.append((f"⋮⋮ {label}", "", {"kind": "panel", "row": ident}))
+                    continue
+                if p is None:
+                    continue
+                tag = (src.get(p["doc"]) or {}).get("tag", _t("닫힘")) if p.get("doc") else own_tag
+                objs.append((f"⋮⋮ {p.get('label') or p['row']}", tag if multi else "", {"kind": "panel", "row": ident}))
+            elif kind == "num" and 0 <= ident < len(s.get("numbers", [])):
+                n = s["numbers"][ident]
+                objs.append((_t("⋮⋮ 정량 숫자 · {0}").format(n.get('label', '')), "", {"kind": "num", "idx": ident}))
+        n_own = sum(1 for p in s.get("panels", []) if not p.get("doc"))
+        objs.append((_t("블롯 설정 · {0}").format(own_tag) + (" (Full)" if full else ""),
+                     _t("패널 {0}").format(n_own) if not full else "", {"kind": "blot"}))
         if any(k.get("kda") not in (None, "") for k in s.get("kda", [])):
             objs.append((_t("   kDa 눈금"), "", {"kind": "text", "key": "kda:0"}))
         if self.doc is not None and getattr(self.doc, "marker", None) is not None and s.get("show_strip"):
             objs.append((_t("   마커 띠"), "", {"kind": "strip"}))
-        for ni, n in enumerate(s.get("numbers", [])):
-            objs.append((_t("   정량 숫자 · {0}").format(n.get('label', '')), "", {"kind": "text", "key": f"numlabel:{ni}"}))
         self._objects = objs
-        self.obj_title.setText(_t("그림 안의 것 · 끌어서 순서") if multi else _t("그림 안의 것"))
-        cur = next((i for i, o in enumerate(objs) if o[2] == self.selection), -1)
+        self.obj_title.setText(_t("그림 안의 것 · 끌어서 순서"))
+        cur = next((i for i, o in enumerate(objs) if self._list_sel(o[2]) == self.selection), -1)
+        self.obj_list.blockSignals(True)
         self.obj_list.set_rows([(t, n) for t, n, _ in objs], cur)
-        for i, (_, _, sel) in enumerate(objs):  # only panel rows can be dragged
+        grey = QtGui.QColor(142, 142, 147)
+        for i, (_, _, sel) in enumerate(objs):  # tiers, blots and number rows can be dragged; bars only on the canvas
             it = self.obj_list.item(i)
             it.setData(Qt.UserRole, sel)
             fl = it.flags() & ~Qt.ItemIsDropEnabled
-            it.setFlags(fl | Qt.ItemIsDragEnabled if sel.get("kind") in ("panel", "tier") else fl & ~Qt.ItemIsDragEnabled)
+            it.setFlags(fl | Qt.ItemIsDragEnabled if sel.get("kind") in ("panel", "tier", "num") else fl & ~Qt.ItemIsDragEnabled)
+            it.setForeground(grey if sel.get("child") else QtGui.QBrush())
+        self.obj_list.blockSignals(False)
+
+    def objects_menu(self, pos):
+        """Right-click on a row of 그림 안의 것: take that thing out of the figure."""
+        it = self.obj_list.itemAt(pos)
+        row = self.obj_list.row(it) if it is not None else -1
+        if not 0 <= row < len(self._objects):
+            return
+        title, _, sel = self._objects[row]
+        self.select_from_list(row)
+        menu = QtWidgets.QMenu(self)
+        h = menu.addAction(title.replace("⋮⋮", "").strip()[:40])
+        h.setEnabled(False)
+        why = self._cannot_remove(sel)
+        a = menu.addAction(_t("그림에서 빼기"), lambda: self.remove_object(sel))
+        a.setEnabled(not why)
+        if why:
+            a.setToolTip(why)
+            menu.setToolTipsVisible(True)
+        menu.exec(self.obj_list.viewport().mapToGlobal(pos))
+
+    def _cannot_remove(self, sel) -> str:
+        """Why the row ``sel`` cannot be taken out ("" = it can)."""
+        kind = sel.get("kind")
+        if kind == "blot":
+            return _t("블롯 설정은 뺄 수 없어요")
+        return ""
+
+    def remove_object(self, sel):
+        s = self.s
+        kind = sel.get("kind")
+        if self._cannot_remove(sel):
+            return
+        if kind == "tier":
+            self.delete_tier_at(sel["ti"])
+            return
+        if kind == "panel":
+            row = sel["row"]
+            if row == figure.GEL_ROW:  # the base image's whole blot
+                self.toggle_own(False)
+                return
+            if row.startswith(figure.GEL_ROW + ":"):  # another image's whole blot: that image leaves the figure
+                d = next((x for x in self.main.docs if self.doc_id(x) == row.split(":", 1)[1]), None)
+                if d is not None:
+                    self.toggle_image(d, False)
+                return
+            self.delete_selection(sel)
+            return
+        if kind == "num":
+            if 0 <= sel["idx"] < len(s.get("numbers", [])):
+                del s["numbers"][sel["idx"]]
+            self.preview.select(None)
+            self.fill_numbers()
+            self.load_from_settings()
+            return
+        if kind == "strip":
+            s["show_strip"] = False
+            self.preview.select(None)
+            self.load_from_settings()
+            return
+        key = sel.get("key", "")
+        if key.startswith("kda:"):
+            s["show_kda"] = False
+            self.preview.select(None)
+            self.load_from_settings()
+        elif key.startswith("cond:"):
+            s["tiers"][int(key.split(":")[1])]["condition"] = ""
+            self.preview.select(None)
+            self.load_from_settings()
+        else:  # a group bar
+            self.delete_selection(sel)
 
     def _on_objects_moved(self):
-        """Panel rows were dragged in 그림 안의 것: the panels follow the new order."""
-        order, tier_order = [], []
+        """A row was dragged in 그림 안의 것: the figure follows the list's order (group bars go
+        with their tier; they move between tiers only on the canvas)."""
+        order = []
         for i in range(self.obj_list.count()):
             sel = self.obj_list.item(i).data(Qt.UserRole) or {}
-            if sel.get("kind") == "panel":
-                order.append(sel["row"])
-            elif sel.get("kind") == "tier":
-                tier_order.append(sel["ti"])
-        tiers = self.s["tiers"]
-        if sorted(tier_order) == list(range(len(tiers))) and tier_order != sorted(tier_order):
-            self._set_tiers([tiers[i] for i in tier_order])
-        by = {p["row"]: p for p in self.s["panels"]}
-        moved = [by[r] for r in order if r in by]
-        rest = [p for p in self.s["panels"] if p["row"] not in order]
-        self.s["panels"] = moved + rest
-        self.load_from_settings()
+            k = sel.get("kind")
+            if k == "tier" and 0 <= sel["ti"] < len(self.s["tiers"]):
+                order.append(("tier", self.s["tiers"][sel["ti"]]))
+            elif k == "panel":
+                order.append(("panel", sel["row"]))
+            elif k == "num":
+                order.append(("num", sel["idx"]))
+        old = self.stack_order()
+        if [(k, id(v) if k == "tier" else v) for k, v in order] == [(k, id(v) if k == "tier" else v) for k, v in old]:
+            self.refresh_objects()  # e.g. a tier dropped among its own bars
+            return
+        sel = self.preview.selected
+        tier = self.s["tiers"][sel["ti"]] if sel and sel.get("kind") == "tier" and 0 <= sel["ti"] < len(self.s["tiers"]) else None
+        self.apply_stack(order)
+        if tier is not None:
+            ti = next(j for j, t in enumerate(self.s["tiers"]) if t is tier)
+            sel = {"kind": "tier", "ti": ti}
+            self.preview.select(sel)
+            self.on_object_selected(sel)
 
     # ---- several images in one figure (Board B): 그림에 넣을 블롯
     @staticmethod
@@ -1983,16 +2280,16 @@ class FigureEditor(QtWidgets.QWidget):
         m = self.main
         out = {}
         for k, d in enumerate(m.docs):
-            if d.raw is None or d is self.doc or not d.analysis.bands:
+            if d.raw is None or d is self.doc or not self.fig_analysis(d).bands:
                 continue
             sig = m.get_corrected(d) if self.s.get("use_corrected") else d.signal
             mk = getattr(d, "marker", None)
             if mk is not None and d.figure is not None and int(d.figure.get("strip_x1", 0)) <= int(d.figure.get("strip_x0", 0)):
-                d.figure["strip_x0"], d.figure["strip_x1"] = figure.guess_ladder_x(mk, d.analysis)  # its marker strip
-            out[self.doc_id(d)] = {"signal": sig, "analysis": d.analysis, "tag": m.doc_key(k), "name": d.name, "doc": d,
+                d.figure["strip_x0"], d.figure["strip_x1"] = figure.guess_ladder_x(mk, self.fig_analysis(d))  # its marker strip
+            out[self.doc_id(d)] = {"signal": sig, "rgb": d.rgb, "analysis": self.fig_analysis(d), "tag": m.doc_key(k), "name": d.name, "doc": d,
                                "figure": d.figure or {}, "marker": getattr(d, "marker", None)}
         if self.doc in m.docs:
-            out["__own__"] = {"tag": m.doc_key(m.docs.index(self.doc)), "name": self.doc.name}
+            out["__own__"] = {"tag": m.doc_key(m.docs.index(self.doc)), "name": self.doc.name, "uid": self.doc.uid}
         return out
 
     def _foreign(self, did):
@@ -2016,25 +2313,27 @@ class FigureEditor(QtWidgets.QWidget):
             own = d is self.doc
             did = self.doc_id(d)
             panels = [p for p in self.s["panels"] if not p.get("doc")] if own else self._foreign(did)
-            ready = own or bool(d.analysis.bands)  # an image without bands stays listed, greyed out
-            on = own or (ready and bool(panels))
+            ready = own or bool(self.fig_analysis(d).bands)  # an image without bands stays listed, greyed out
+            # the base image (기준) can be unticked too; it still places the lanes
+            on = (not self.s.get("own_off")) if own else (ready and bool(panels))
             row = QtWidgets.QWidget()
             hl = QtWidgets.QHBoxLayout(row)
             hl.setContentsMargins(6, 2, 6, 0)
             cb = ElideCheckBox(f"{m.doc_key(k)} · {d.name}")
             cb.setChecked(on)
-            cb.setEnabled(not own and ready)
+            cb.setEnabled(ready)
             hl.addWidget(cb, 1)
             if own:
-                note = _t("기준")
+                note = _t("기준") if on else _t("레인 기준")
                 color = None
+                cb.setToolTip(_t("{0}\n그림을 연 이미지입니다. 체크를 풀면 블롯은 빠지고, 레인 위치와 레인 이름은 계속 이 이미지를 따릅니다").format(d.name))
             elif not ready:
                 note, color = _t("밴드 없음"), None
                 cb.setToolTip(_t("{0}\n이 이미지에서 밴드를 먼저 찾으면 그림에 넣을 수 있습니다").format(d.name))
             elif d.mode == core.MODE_GEL:
                 note, color = _t("겔"), None
             else:
-                note, color = _t("레인 {0}개").format(len(figure.lane_centres(d.analysis))), None
+                note, color = _t("레인 {0}개").format(len(figure.lane_centres(self.fig_analysis(d)))), None
             nl = QtWidgets.QLabel(note)
             if color:
                 nl.setStyleSheet(f"color: {color}; font-size: 11px;")
@@ -2042,7 +2341,9 @@ class FigureEditor(QtWidgets.QWidget):
                 theme.hint(nl)
             hl.addWidget(nl)
             self.blot_lay.addWidget(row)
-            if not own and ready:
+            if own:
+                cb.toggled.connect(self.toggle_own)
+            elif ready:
                 cb.toggled.connect(lambda c, d=d: self.toggle_image(d, c))
             if not on:
                 continue
@@ -2053,7 +2354,7 @@ class FigureEditor(QtWidgets.QWidget):
             line, used_w = None, 0
             shown = ({p["row"] for p in panels if p.get("show", True)} if own
                      else {p.get("src_row") for p in panels})
-            for r in d.analysis.rows:
+            for r in self.fig_analysis(d).rows:
                 b = QtWidgets.QPushButton(r.name)
                 b.setCheckable(True)
                 b.setChecked(r.name in shown)
@@ -2105,8 +2406,8 @@ class FigureEditor(QtWidgets.QWidget):
         self.load_from_settings()
 
     def _new_foreign_panel(self, d, name):
-        ri = next((i for i, r in enumerate(d.analysis.rows) if r.name == name), 0)
-        pad = int(round(0.6 * d.analysis.rows[ri].height)) if d.analysis.rows else 4
+        ri = next((i for i, r in enumerate(self.fig_analysis(d).rows) if r.name == name), 0)
+        pad = int(round(0.6 * self.fig_analysis(d).rows[ri].height)) if self.fig_analysis(d).rows else 4
         key = core.unique_name(f"{name} · {d.name}", [p["row"] for p in self.s["panels"]])
         return {"row": key, "src_row": name, "doc": self.doc_id(d), "show": True, "label": f"IB: {name}",
                 "pad_top": pad, "pad_bottom": pad}
@@ -2114,13 +2415,20 @@ class FigureEditor(QtWidgets.QWidget):
     def toggle_image(self, d, on):
         did = self.doc_id(d)
         if on and not self._foreign(did):
-            rows = d.analysis.rows
+            rows = self.fig_analysis(d).rows
             pick = next((r for r in rows if r.role != core.ROLE_CONTROL), rows[0] if rows else None)
             if pick is not None:
                 self.s["panels"].append(self._new_foreign_panel(d, pick.name))
         elif not on:
             self.s["panels"] = [p for p in self.s["panels"] if p.get("doc") != did]
         self.load_from_settings()
+
+    def toggle_own(self, on):
+        """the base image's blot in or out of the figure (its protein choices are kept)."""
+        self.s["own_off"] = not on
+        self.preview.select(None)
+        self.on_object_selected(None)
+        QtCore.QTimer.singleShot(0, self.load_from_settings)
 
     def toggle_protein(self, d, name, on):
         if d is self.doc:
@@ -2139,7 +2447,7 @@ class FigureEditor(QtWidgets.QWidget):
     def _report_missing(self, src):
         """빈 칸 in panels from other images: one line in the canvas footer."""
         msgs = []
-        a = self.doc.analysis
+        a = self.fig_analysis()
         a.ensure_lane_labels()
         for p in self.s["panels"]:
             sd = src.get(p.get("doc") or "")
@@ -2154,9 +2462,16 @@ class FigureEditor(QtWidgets.QWidget):
         elif self.foot_msg.text().startswith("● ") and _t("열려 있지 않습니다") in self.foot_msg.text():
             self.status("")
 
+    @staticmethod
+    def _list_sel(sel: dict) -> dict:
+        """The selection a row of 그림 안의 것 stands for."""
+        if sel.get("kind") == "num":
+            return {"kind": "text", "key": f"numlabel:{sel['idx']}"}
+        return {k: v for k, v in sel.items() if k != "child"}
+
     def select_from_list(self, row):
         if 0 <= row < len(self._objects):
-            sel = self._objects[row][2]
+            sel = self._list_sel(self._objects[row][2])
             if not sel:
                 return
             self.preview.select(sel)
@@ -2179,14 +2494,25 @@ class FigureEditor(QtWidgets.QWidget):
             n = len(s["lanes"])
             self.make_group(ti, list(range(min(2, n))))
             self.status(_t("레인 이름을 마우스로 긁어 고른 뒤 우클릭 › ‘그룹 막대로 묶기’ 로도 만들 수 있습니다"))
+        elif what == "lanes_back":
+            for ti, t in enumerate(s["tiers"]):
+                if t.get("auto") and t.get("off"):
+                    t.pop("off")
+                    self.load_from_settings()
+                    self.preview.select({"kind": "tier", "ti": ti})
+                    self.on_object_selected({"kind": "tier", "ti": ti})
+                    break
+        elif what == "gtier":
+            self.add_empty_group_tier()
         elif what == "cond":
-            if not s["tiers"]:
+            if not any(not t.get("off") for t in s["tiers"]):
                 self.add_tier_at(0)
-            t = s["tiers"][0]
+            ci = next(i for i, t in enumerate(s["tiers"]) if not t.get("off"))
+            t = s["tiers"][ci]
             if not (t.get("condition") or "").strip():
                 t["condition"] = "Condition"
             self.load_from_settings()
-            self.select_from_key("cond:0")
+            self.select_from_key(f"cond:{ci}")
             self.preview.start_edit()
         elif what == "kda":
             self.right.setCurrentIndex(1)
@@ -2237,7 +2563,6 @@ class FigureEditor(QtWidgets.QWidget):
                 sp.valueChanged.connect(lambda v, p=p, key=key: self._panel_pad(p, key, v))
                 t.setCellWidget(i, col, sp)
         t.blockSignals(False)
-        t.resizeColumnToContents(0)
 
     def _panel_pad(self, p, key, v):
         p[key] = int(v)
@@ -2305,7 +2630,7 @@ class FigureEditor(QtWidgets.QWidget):
         b = QtWidgets.QPushButton(_t("선택 그룹 삭제"))
         b.clicked.connect(self.delete_group)
         hb.addWidget(b)
-        self.w_bar = QtWidgets.QCheckBox(_t("막대 표시"))
+        self.w_bar = _controls_wrap(_t("막대 표시"))
         self.w_bar.toggled.connect(self.on_bar_toggled)
         hb.addWidget(self.w_bar)
         hb.addStretch(1)
@@ -2487,7 +2812,7 @@ class FigureEditor(QtWidgets.QWidget):
 
     # ------------------------------------------------------------ fonts and sides
     def _build_fonts(self):
-        g = self._group(_t("글자 크기 · 위치"))
+        g = self._group(_t("글자 크기 (종류별)"))
         f = QtWidgets.QFormLayout(g)
         self.w_fonts = {}
         for key, (label, _) in figure.FONT_CATEGORIES.items():
@@ -2512,8 +2837,8 @@ class FigureEditor(QtWidgets.QWidget):
             cb.addItem(_t("왼쪽"), "left")
             cb.addItem(_t("오른쪽"), "right")
             cb.currentIndexChanged.connect(lambda _=None, cb=cb, key=key: self.set(key, cb.currentData()))
-        f.addRow(_t("단백질 이름 위치"), self.w_prot_side)
-        f.addRow(_t("kDa 눈금 위치"), self.w_kda_side)
+        self._keep(self.w_prot_side)  # 1.5.7: on the blot's page / the kDa tick's page
+        self._keep(self.w_kda_side)
         return g
 
     def set_font(self, key, v):
@@ -2711,6 +3036,8 @@ class FigureEditor(QtWidgets.QWidget):
         if below is not None:
             tier["texts"] = figure.fill_texts("copy", len(self.s["lanes"]), below)
         i = max(0, min(i, len(tiers)))
+        if i < len(tiers):
+            tier["pos"] = tiers[i].get("pos", "top")  # right above that tier, wherever it is (1.4.9)
         tiers.insert(i, tier)
         self._set_tiers(tiers)
         self.cur_tier = i
@@ -2780,18 +3107,175 @@ class FigureEditor(QtWidgets.QWidget):
         self.status(_t("블롯을 {0}로 옮겼습니다").format(_t("위") if n < i else _t("아래")))
 
     def move_tier_to(self, ti: int, to: int):
-        tiers = list(self.s["tiers"])
-        if not (0 <= ti < len(tiers)) or not (0 <= to < len(tiers)) or ti == to:
+        """한 층 위로 / 아래로: one step up or down the whole stack (1.4.9)."""
+        i = self.preview.stack_index("tier", ti)
+        if i is None or to == ti:
             return
-        t = tiers.pop(ti)
-        tiers.insert(to, t)
-        self._set_tiers(tiers)
-        self.cur_tier = to
+        self.on_stack_moved("tier", ti, i - 1 if to < ti else i + 2)
+
+    # ---- the vertical stack: tiers, blots and number rows in one order (1.4.9)
+    def stack_order(self) -> list:
+        """[(kind, item)] from top to bottom as drawn: ("tier", tier dict), ("panel", row), ("num", index)."""
+        out = []
+        for it in self.preview.stack_items():
+            if it["kind"] == "tier":
+                if 0 <= it["id"] < len(self.s["tiers"]):
+                    out.append(("tier", self.s["tiers"][it["id"]]))
+            else:
+                out.append((it["kind"], it["id"]))
+        return out
+
+    def apply_stack(self, order: list, sel: Optional[dict] = None):
+        """Put everything in ``order`` (from stack_order, rearranged): every tier and number row
+        gets its place (pos) between the blots, the tiers and the blots their order."""
+        pos = figure.stack_positions([(k, id(v) if k == "tier" else v) for k, v in order])
+        new_tiers = [v for k, v in order if k == "tier"]
+        new_tiers += [t for t in self.s["tiers"] if all(t is not u for u in new_tiers)]
+        for (k, v), ps in zip(order, pos):
+            if k == "tier":
+                v["pos"] = ps
+            elif k == "num" and 0 <= int(v) < len(self.s["numbers"]):
+                self.s["numbers"][int(v)]["pos"] = ps
+        self._set_tiers(new_tiers)
+        rows = [v for k, v in order if k == "panel"]
+        if any(r.startswith(figure.GEL_ROW) for r in rows):  # Full blot: whole images move as blocks
+            doc_of = lambda r: r.split(":", 1)[1] if ":" in r else ""  # noqa: E731
+            docs = [doc_of(r) for r in rows]
+            self.s["panels"] = sorted(self.s["panels"], key=lambda p: docs.index(p.get("doc") or "")
+                                      if (p.get("doc") or "") in docs else len(docs))
+        else:
+            it = iter(rows)
+            by = {p["row"]: p for p in self.s["panels"]}
+            self.s["panels"] = [by[next(it)] if p["row"] in rows else p for p in self.s["panels"]]
         self.load_from_settings()
-        sel = {"kind": "tier", "ti": to}
+        self.render()
+        if sel:
+            self.preview.select(sel)
+            self.on_object_selected(sel)
+
+    def on_stack_moved(self, kind: str, ident, n: int):
+        """A tier or a blot dragged (canvas ⋮⋮, 그림 안의 것, ⌘↑/⌘↓) to insertion point ``n``."""
+        order = self.stack_order()
+        tier = self.s["tiers"][ident] if kind == "tier" and 0 <= ident < len(self.s["tiers"]) else None
+        i = next((j for j, (k, v) in enumerate(order) if k == kind and (v is tier if tier is not None else v == ident)), None)
+        if i is None or n in (i, i + 1):
+            return
+        item = order.pop(i)
+        order.insert(n - 1 if n > i else n, item)
+        self.apply_stack(order)
+        if tier is not None:
+            ti = next(j for j, t in enumerate(self.s["tiers"]) if t is tier)
+            self.cur_tier = ti
+            sel = {"kind": "tier", "ti": ti}
+        else:
+            sel = {"kind": "panel", "row": ident} if kind == "panel" else None
+        if sel:
+            self.preview.select(sel)
+            self.on_object_selected(sel)
+        self.status(_t("순서를 바꿨습니다"))
+
+    def bar_fits(self, tier: dict, first: int, last: int, skip=None) -> bool:
+        return all(g is skip or int(g["last"]) < first or int(g["first"]) > last for g in tier.get("groups", []))
+
+    def on_bar_moved(self, ti: int, gi: int, to, shift: int = 0):
+        """One group bar dragged to another group tier, or to a new tier at stack insertion point
+        ``to[1]`` (1.4.9). The tier it leaves stays, even when empty."""
+        try:
+            src = self.s["tiers"][ti]
+            g = src["groups"][gi]
+        except (IndexError, KeyError):
+            return
+        n = len(self.s["lanes"])
+        first, last = int(g["first"]) + shift, int(g["last"]) + shift
+        if first < 0 or last >= n:
+            return
+        if to[0] == "tier":
+            dst = self.s["tiers"][to[1]]
+            if dst["kind"] != "groups" or not self.bar_fits(dst, first, last, skip=g if dst is src else None):
+                self.status(_t("그 층에는 같은 레인에 막대가 있어 놓을 수 없습니다"))
+                return
+            held = self._hold_group_overrides()
+            src["groups"].remove(g)
+            g["first"], g["last"] = first, last
+            dst["groups"].append(g)
+            dst["groups"].sort(key=lambda x: int(x["first"]))
+            self._put_group_overrides(held)
+            self.load_from_settings()
+            self.render()
+        else:
+            order = self.stack_order()
+            dst = figure.default_tier("groups", n)
+            held = self._hold_group_overrides()
+            src["groups"].remove(g)
+            g["first"], g["last"] = first, last
+            dst["groups"] = [g]
+            order.insert(max(0, min(int(to[1]), len(order))), ("tier", dst))
+            self.apply_stack(order)
+            self._put_group_overrides(held)
+            self.render()
+        tj = next(j for j, t in enumerate(self.s["tiers"]) if t is dst)
+        gj = next(j for j, x in enumerate(dst["groups"]) if x is g)
+        sel = {"kind": "text", "key": f"group:{tj}:{gj}"}
         self.preview.select(sel)
         self.on_object_selected(sel)
-        self.status(_t("층을 {0}로 옮겼습니다").format(_t("위") if to < ti else _t("아래")))
+        self.status(_t("그룹 막대를 옮겼습니다"))
+
+    def _hold_group_overrides(self) -> list:
+        """Take the per-bar text adjustments out, tied to their bars (put back with _put_group_overrides)."""
+        held = []
+        for key in [k for k in self.s["overrides"] if k.startswith("group:")]:
+            _, ti, gi = key.split(":")
+            o = self.s["overrides"].pop(key)
+            try:
+                t = self.s["tiers"][int(ti)]
+                held.append((t["groups"][int(gi)], o))
+            except (IndexError, KeyError, ValueError):
+                pass
+        return held
+
+    def _put_group_overrides(self, held: list):
+        for g, o in held:
+            for ti, t in enumerate(self.s["tiers"]):
+                gi = next((j for j, x in enumerate(t.get("groups", [])) if x is g), None)
+                if gi is not None:
+                    self.s["overrides"][f"group:{ti}:{gi}"] = o
+                    break
+
+    def add_empty_group_tier(self):
+        """추가 › 그룹 층 (빈 층): an empty group tier above the selected tier (else on top)."""
+        sel = self.preview.selected or {}
+        tiers = list(self.s["tiers"])
+        t = figure.default_tier("groups", len(self.s["lanes"]))
+        if sel.get("kind") in ("tier", "cells") and 0 <= sel["ti"] < len(tiers):
+            i = sel["ti"]
+            t["pos"] = tiers[i].get("pos", "top")
+        else:
+            i = 0
+        tiers.insert(i, t)
+        self._set_tiers(tiers)
+        self.cur_tier = i
+        self.load_from_settings()
+        self.render()
+        sel = {"kind": "tier", "ti": i}
+        self.preview.select(sel)
+        self.on_object_selected(sel)
+        self.status(_t("빈 그룹 층을 넣었습니다. 그룹 막대를 끌어다 놓으세요 (필요 없으면 층 삭제)"))
+
+    def move_bar_menu(self, menu, ti: int, gi: int):
+        """그룹 막대 우클릭 › 다른 층으로 옮기기 ▸"""
+        g = self.s["tiers"][ti]["groups"][gi]
+        sub = menu.addMenu(_t("다른 층으로 옮기기"))
+        for tj, t in enumerate(self.s["tiers"]):
+            if t["kind"] != "groups" or tj == ti:
+                continue
+            names = " · ".join(x.get("text", "") for x in t.get("groups", [])[:3]) or _t("비어 있음")
+            a = sub.addAction(_t("그룹 층 {0} ({1})").format(tj + 1, names), lambda tj=tj: self.on_bar_moved(ti, gi, ("tier", tj)))
+            a.setEnabled(self.bar_fits(t, int(g["first"]), int(g["last"])))
+        sub.addSeparator()
+        i = self.preview.stack_index("tier", ti)
+        if i is not None:
+            sub.addAction(_t("새 층 (위)"), lambda: self.on_bar_moved(ti, gi, ("new", i)))
+            sub.addAction(_t("새 층 (아래)"), lambda: self.on_bar_moved(ti, gi, ("new", i + 1)))
 
     def duplicate_tier(self, ti: int):
         import copy as _copy
@@ -2811,8 +3295,12 @@ class FigureEditor(QtWidgets.QWidget):
         tiers = list(self.s["tiers"])
         if not (0 <= ti < len(tiers)):
             return
-        if tiers[ti].get("auto"):
-            self.status(_t("레인 이름 층은 지울 수 없습니다. 칸을 비우면 그림에서 사라집니다"))
+        if tiers[ti].get("auto"):  # the lane names leave the figure (kept in the main window; [+] puts them back)
+            tiers[ti]["off"] = True
+            self.preview.select(None)
+            self.on_object_selected(None)
+            self.load_from_settings()
+            self.status(_t("레인 이름 층을 그림에서 뺐습니다. 다시 넣으려면 [+] › 레인 이름 층"))
             return
         del tiers[ti]
         self._set_tiers(tiers)
@@ -2829,11 +3317,14 @@ class FigureEditor(QtWidgets.QWidget):
             return
         first, last = min(lanes), max(lanes)
         tiers = list(self.s["tiers"])
-        above = ti - 1
-        free = above >= 0 and tiers[above]["kind"] == "groups" and all(
-            int(g["last"]) < first or int(g["first"]) > last for g in tiers[above].get("groups", []))
+        order = self.stack_order()
+        i = next((j for j, (k, v) in enumerate(order) if k == "tier" and v is tiers[ti]), None)
+        up = order[i - 1] if i else None  # the row right above in the figure
+        above = next((j for j, t in enumerate(tiers) if up and up[0] == "tier" and t is up[1]), -1)
+        free = above >= 0 and tiers[above]["kind"] == "groups" and self.bar_fits(tiers[above], first, last)
         if not free:
             tier = figure.default_tier("groups", len(self.s["lanes"]))
+            tier["pos"] = tiers[ti].get("pos", "top")
             tiers.insert(ti, tier)
             self._set_tiers(tiers)
             above = ti
@@ -2912,8 +3403,7 @@ class FigureEditor(QtWidgets.QWidget):
             a = menu.addAction(_t("한 층 아래로"), lambda: self.move_tier_to(ti, ti + 1))
             a.setEnabled(ti + 1 < len(self.s["tiers"]))
             menu.addAction(_t("층 복제"), lambda: self.duplicate_tier(ti))
-            a = menu.addAction(_t("층 삭제"), lambda: self.delete_tier_at(ti))
-            a.setEnabled(not tier.get("auto"))
+            menu.addAction(_t("그림에서 빼기") if tier.get("auto") else _t("층 삭제"), lambda: self.delete_tier_at(ti))
         elif kind in ("text", "texts"):
             keys = self.sel_keys(sel)
             info = self._text_info(keys[0]) or {"text": keys[0]}
@@ -2935,14 +3425,31 @@ class FigureEditor(QtWidgets.QWidget):
                 a.setCheckable(True)
                 a.setChecked(bool(tier.get("bar", True)))
                 a.toggled.connect(lambda on: (tier.__setitem__("bar", on), self.render()))
+                self.move_bar_menu(menu, int(ti), int(gi))
                 menu.addAction(_t("이 그룹 지우기"), lambda: self.delete_selection(sel))
             cat = self.key_cat(keys[0])
             if cat in figure.FONT_CATEGORIES:
                 menu.addSeparator()
                 label = figure.FONT_CATEGORIES[cat][0]
                 menu.addAction(_t("'{0}' 전체 글자 크기… ({1:g} pt)").format(label, self.s['fonts'].get(cat, 8)), lambda: self._ask_cat_size(cat))
-        elif kind == "panel":
-            menu.addAction(_t("이 패널 그림에서 숨기기"), lambda: self.delete_selection(sel))
+        elif kind in ("panel", "blot"):
+            p = next((q for q in self.s["panels"] if q["row"] == sel.get("row")), None) if kind == "panel" else None
+            did = (p or {}).get("doc") or "__own__"
+            src = self.sources()
+            tag = (src.get(did) or {}).get("tag", "") if did != "__own__" else src.get("__own__", {}).get("tag", "")
+            t = menu.addAction(_t("밝기·대비 · 블롯 {0}").format(tag))
+            t.setEnabled(False)
+            cur = figure.brightness_of(self.s, did)
+            grp = QtGui.QActionGroup(menu)
+            for key, text in self.BRIGHTNESS:
+                a = menu.addAction(_t(text))
+                a.setCheckable(True)
+                a.setChecked(key == cur)
+                grp.addAction(a)
+                a.triggered.connect(lambda _=False, key=key: self.set_brightness(did, key))
+            if kind == "panel":
+                menu.addSeparator()
+                menu.addAction(_t("이 패널 그림에서 숨기기"), lambda: self.delete_selection(sel))
         else:
             menu.addAction(_t("위에 이름 층 추가"), lambda: self.add_tier_at(0))
         menu.exec(gpos)
@@ -2986,7 +3493,7 @@ class FigureEditor(QtWidgets.QWidget):
         f.addRow(_t("글자 크기"), sp)
         hb = QtWidgets.QHBoxLayout()
         for key, label in (("bold", _t("굵게")), ("italic", _t("기울임"))):
-            c = QtWidgets.QCheckBox(label)
+            c = _controls_wrap(label)
             c.setChecked(bool(st.get(key)))
             c.toggled.connect(lambda on, key=key: self.apply_style(sel, **{key: on}))
             hb.addWidget(c)
@@ -3001,11 +3508,28 @@ class FigureEditor(QtWidgets.QWidget):
         f.addRow(theme_lab)
         self._props_style(f, sel)
 
-    def _props_tier_card(self, ti):
+    def _props_tier_card(self, ti, content: bool = False):
         t = self.s["tiers"][ti]
         kind = _t("이름 층") if t["kind"] == "lanes" else _t("그룹 막대 층")
+        if content:  # 1.4.9: 내용 — the tier's title and every name in it, edited here
+            c = self._p_box(_t("내용 · {0} {1}").format(kind, ti + 1))
+            self._p_line(c, _t("조건 이름 (제목)"), t.get("condition", ""), lambda v: t.__setitem__("condition", v))
+            if t["kind"] == "lanes":
+                for li in range(len(self.s["lanes"])):
+                    acc = self._text_access(f"lane:{ti}:{li}")
+                    if acc:
+                        self._p_line(c, f"L{li + 1}", acc[0](), acc[1])
+            else:
+                for gi, g in enumerate(t.get("groups", [])):
+                    self._p_line(c, f"L{int(g['first']) + 1}–L{int(g['last']) + 1}", g.get("text", ""),
+                                 lambda v, g=g: g.__setitem__("text", v))
+                if not t.get("groups"):
+                    lab = QtWidgets.QLabel(_t("빈 층입니다. 캔버스에서 그룹 막대를 끌어다 놓으세요."))
+                    lab.setWordWrap(True)
+                    c.addRow(lab)
         f = self._p_box(f"{kind} {ti + 1}" + (_t(" (레인 이름)") if t.get("auto") else ""))
-        self._p_line(f, _t("조건 이름"), t.get("condition", ""), lambda v: t.__setitem__("condition", v))
+        if not content:
+            self._p_line(f, _t("조건 이름"), t.get("condition", ""), lambda v: t.__setitem__("condition", v))
         self._p_combo(f, _t("조건 위치"), [(_t("왼쪽"), "left"), (_t("오른쪽"), "right")], t.get("cond_side", "left"),
                       lambda v: t.__setitem__("cond_side", v))
         self._p_combo(f, _t("회전 (층 전체)"), [(f"{r}°", r) for r in self.ROTATIONS], int(t.get("rotation", 0)),
@@ -3021,10 +3545,8 @@ class FigureEditor(QtWidgets.QWidget):
         else:
             self._p_check(f, _t("막대 표시"), t.get("bar", True), lambda on: t.__setitem__("bar", on))
         hb = QtWidgets.QHBoxLayout()
-        for label, fn, ok in ((_t("한 층 위"), lambda: self.move_tier_to(ti, ti - 1), ti > 0),
-                              (_t("한 층 아래"), lambda: self.move_tier_to(ti, ti + 1), ti + 1 < len(self.s["tiers"])),
-                              (_t("복제"), lambda: self.duplicate_tier(ti), True),
-                              (_t("삭제"), lambda: self.delete_tier_at(ti), not t.get("auto"))):
+        for label, fn, ok in ((_t("복제"), lambda: self.duplicate_tier(ti), True),
+                              (_t("그림에서 빼기") if t.get("auto") else _t("삭제"), lambda: self.delete_tier_at(ti), True)):
             b = QtWidgets.QPushButton(label)
             b.setEnabled(ok)
             b.clicked.connect(fn)
@@ -3119,7 +3641,7 @@ class FigureEditor(QtWidgets.QWidget):
         if self.doc is None or self.doc.marker is None:
             self.status(_t("먼저 마커 이미지를 불러오세요"))
             return
-        x0, x1 = figure.guess_ladder_x(self.doc.marker, self.doc.analysis)
+        x0, x1 = figure.guess_ladder_x(self.doc.marker, self.fig_analysis())
         self.set_strip_region(x0, x1, 0)
 
     def fill_kda(self):
@@ -3241,12 +3763,43 @@ class FigureEditor(QtWidgets.QWidget):
         f.addRow(label, sp)
         return sp
 
+    @staticmethod
+    def _p_hint(text):
+        lab = QtWidgets.QLabel(text)
+        lab.setWordWrap(True)
+        theme.hint(lab)
+        return lab
+
     def _p_check(self, f, label, value, on_set, sync=True):
-        c = QtWidgets.QCheckBox(label)
+        c = _controls_wrap(label)
         c.setChecked(bool(value))
         c.toggled.connect(lambda on: (on_set(on), self._p_changed(sync)))
         f.addRow(c)
         return c
+
+    BRIGHTNESS = (("raw", "원본 그대로"), ("auto", "자동 대비"))
+
+    def set_brightness(self, did, mode):
+        """1.5.7: 원본 그대로 / 자동 대비 of one blot (all its panels)."""
+        b = self.s.setdefault("brightness", {})
+        if mode == "raw":
+            b.pop(did, None)
+        else:
+            b[did] = mode
+        self.render()
+        if self.selection:
+            QtCore.QTimer.singleShot(0, lambda sel=dict(self.selection): self.show_props(sel))
+
+    def _p_brightness(self, f, did):
+        cb = QtWidgets.QComboBox()
+        for key, text in self.BRIGHTNESS:
+            cb.addItem(_t(text), key)
+        cb.setCurrentIndex(max(0, cb.findData(figure.brightness_of(self.s, did))))
+        cb.setToolTip(_t("원본 그대로: 이 블롯 이미지의 가장 약한 픽셀 = 흰색, 가장 강한 픽셀 = 검정, 그 사이는 직선.\n"
+                         "자동 대비: 패널마다 0.5–99.8 % 구간을 늘려 흐린 밴드를 진하게 보여 줍니다.\n미리보기에서 블롯을 우클릭해도 바꿀 수 있습니다."))
+        cb.currentIndexChanged.connect(lambda _=None: self.set_brightness(did, cb.currentData()))
+        f.addRow(_t("밝기·대비"), cb)
+        return cb
 
     def _p_combo(self, f, label, items, value, on_set, sync=True):
         cb = QtWidgets.QComboBox()
@@ -3260,8 +3813,8 @@ class FigureEditor(QtWidgets.QWidget):
     def on_object_selected(self, sel):
         self.selection = sel
         self.show_props(sel)
-        self.props_tabs.setCurrentIndex(0)
-        cur = next((i for i, o in enumerate(getattr(self, "_objects", [])) if o[2] == sel), -1)
+        self.props_tabs.setCurrentIndex(0 if sel else 1)  # 1.5.7: nothing selected = 그림 전체
+        cur = next((i for i, o in enumerate(getattr(self, "_objects", [])) if self._list_sel(o[2]) == sel), -1)
         if hasattr(self, "obj_list"):
             self.obj_list.blockSignals(True)
             if cur >= 0:
@@ -3272,6 +3825,8 @@ class FigureEditor(QtWidgets.QWidget):
 
     def show_props(self, sel):
         self._clear_props()
+        if hasattr(self, "props_tabs"):
+            self.props_tabs.setCurrentIndex(0 if sel else 1)  # 1.5.7: nothing selected = 그림 전체
         if not sel or self.doc is None:
             hint = QtWidgets.QLabel(_t("미리보기에서 글자, 단백질 패널, 마커 띠를 클릭하면 여기에서 그 대상을 고칠 수 있습니다.\n\n왼쪽 '그림 안의 것'에서 골라도 됩니다. 글자 크기·대비 같은 전체 설정은 '그림 전체'에 있습니다."))
             hint.setWordWrap(True)
@@ -3289,7 +3844,7 @@ class FigureEditor(QtWidgets.QWidget):
                 self._props_cells(sel)
         elif kind == "tier":
             if 0 <= sel["ti"] < len(s["tiers"]):
-                self._props_tier_card(sel["ti"])
+                self._props_tier_card(sel["ti"], content=True)
         elif kind == "texts":
             self._props_texts(sel)
         elif kind == "text":
@@ -3316,6 +3871,7 @@ class FigureEditor(QtWidgets.QWidget):
         self.props_layout.addWidget(b, 0, Qt.AlignLeft)
         self.props_layout.addStretch(1)
         theme.unify(self.props_layout.parentWidget())  # cards like every inspector
+        fit_inspector(self.props_layout.parentWidget())
         _ = s
 
     # text content of a key: (getter, setter) or None for computed texts (numbers)
@@ -3355,7 +3911,7 @@ class FigureEditor(QtWidgets.QWidget):
         if acc:
             get, put = acc
             self._p_line(f, _t("내용"), get(), put)
-        else:
+        elif key.startswith("num"):
             lab = QtWidgets.QLabel(_t("(정량값에서 계산된 숫자 — 아래 '정량 숫자 줄'에서 형식을 바꿉니다)"))
             lab.setWordWrap(True)
             f.addRow(lab)
@@ -3404,12 +3960,10 @@ class FigureEditor(QtWidgets.QWidget):
             f = self._p_box(_t("겔 전체 패널"))
             s = self.s
             self._p_line(f, _t("왼쪽 라벨"), s.get("gel_label", ""), lambda v: s.__setitem__("gel_label", v))
-            crop = s.get("gel_crop") or figure.default_gel_crop(self.doc.analysis, self.doc.raw.shape)
-            s["gel_crop"] = list(crop)
+            crop = s.get("gel_box") or figure.default_gel_crop(self.fig_analysis(), self.doc.raw.shape)
+            s["gel_box"] = list(crop)
             for i, lab in enumerate((_t("왼쪽 x"), _t("위 y"), _t("오른쪽 x"), _t("아래 y"))):
-                self._p_num(f, lab, int(crop[i]), 0, 100000, 1, None, " px", lambda v, i=i: s["gel_crop"].__setitem__(i, int(v)))
-            self._p_combo(f, _t("형태"), [(_t("겔 전체 한 패널"), "full"), (_t("단백질(행)별 잘라내기"), "rows")], s.get("layout", "rows"),
-                          lambda v: s.__setitem__("layout", v))
+                self._p_num(f, lab, int(crop[i]), 0, 100000, 1, None, " px", lambda v, i=i: s["gel_box"].__setitem__(i, int(v)))
             return
         p = next((p for p in self.s["panels"] if p["row"] == row), None)
         if p is None:
@@ -3429,54 +3983,49 @@ class FigureEditor(QtWidgets.QWidget):
         f.addRow(lab)
 
     def _props_blot(self):
-        """The blot of this image (Board A): 보기 · 너비 · 잘라낼 영역 / 밝기 범위 · 감마 · 테두리 /
-        kDa 눈금 · 단백질 이름 · 글자 크기."""
+        """The blot of this image (1.5.7: its own settings only): 너비 · 좌우 여백 · 잘라낼 영역 /
+        밝기·대비 · 테두리 / 단백질 이름 위치. Figure-wide things (fonts, sizes, gaps) are under 그림 전체."""
         s = self.s
         src = self.sources()
         tag = src.get("__own__", {}).get("tag", "")
         f = self._p_box(_t("블롯 · {0}").format(tag))
-        self._p_combo(f, _t("보기"), [(_t("레인별 자르기"), "rows"), ("Full blot", "full")], s.get("layout", "rows"),
-                      lambda v: s.__setitem__("layout", v))
         self._p_num(f, _t("너비"), round(float(s["width_in"]) * 25.4, 1), 10, 400, 1, 1, " mm",
                     lambda v: s.__setitem__("width_in", float(v) / 25.4))
+        for key, label in (("margin_left_px", _t("왼쪽 여백")), ("margin_right_px", _t("오른쪽 여백"))):
+            v = int(s["margin_px"] if s.get(key) is None else s[key])
+            sp = self._p_num(f, label, v, -500, 2000, 1, None, " px", lambda v, key=key: s.__setitem__(key, int(v)))
+            if sp is not None:
+                sp.setToolTip(_t("바깥쪽 레인 박스 밖으로 더 보여줄 블롯 픽셀 (음수 = 안쪽으로 자름). 모든 패널에 같이 적용"))
         b = QtWidgets.QPushButton(_t("초기화"))
 
         def reset_crop():
             s["margin_left_px"] = s["margin_right_px"] = None
-            s["gel_crop"] = None
+            s["gel_box"] = None
+            a = self.fig_analysis()
             for p in s["panels"]:
                 if not p.get("doc"):
-                    ri = next((i for i, r in enumerate(self.doc.analysis.rows) if r.name == p["row"]), None)
+                    ri = next((i for i, r in enumerate(a.rows) if r.name == p["row"]), None)
                     if ri is not None:
-                        p["pad_top"] = p["pad_bottom"] = int(round(0.6 * self.doc.analysis.rows[ri].height))
+                        p["pad_top"] = p["pad_bottom"] = int(round(0.6 * a.rows[ri].height))
             self._p_changed()
         b.clicked.connect(reset_crop)
         lab = QtWidgets.QLabel(_t("잘라낼 영역"))
         lab.setToolTip(_t("미리보기에서 더블클릭 후 패널 가장자리를 끌어 정합니다"))
         f.addRow(lab, b)
         f = self._p_box("")
-        self._p_check(f, _t("밝기 범위 자동 (패널마다)"), s.get("per_panel", True), lambda on: s.__setitem__("per_panel", on))
-        self._p_num(f, _t("감마"), float(s["gamma"]), 0.2, 4.0, 0.05, 2, "", lambda v: s.__setitem__("gamma", float(v)))
+        self._p_brightness(f, "__own__")
+        if figure.brightness_of(s) == "auto":
+            self._p_check(f, _t("패널마다 따로 대비 맞춤"), s.get("per_panel", True), lambda on: s.__setitem__("per_panel", on))
+            self._p_num(f, _t("감마"), float(s["gamma"]), 0.2, 4.0, 0.05, 2, "", lambda v: s.__setitem__("gamma", float(v)))
         self._p_check(f, _t("테두리 선"), float(s.get("frame_lw", 0.8)) > 0,
                       lambda on: s.__setitem__("frame_lw", (s.get("_frame_lw_on") or 0.8) if on else
                                                (s.__setitem__("_frame_lw_on", s.get("frame_lw") or 0.8) or 0.0)))
+        if float(s.get("frame_lw", 0.8)) > 0:
+            self._p_num(f, _t("테두리 두께"), float(s.get("frame_lw", 0.8)), 0.1, 5.0, 0.1, 2, " pt",
+                        lambda v: s.__setitem__("frame_lw", float(v)))
         f = self._p_box("")
-        kda_now = "hide" if not s.get("show_kda") else s.get("kda_side", "left")
-
-        def set_kda(v):
-            s["show_kda"] = v != "hide"
-            if v != "hide":
-                s["kda_side"] = v
-        self._p_combo(f, _t("kDa 눈금"), [(_t("왼쪽"), "left"), (_t("오른쪽"), "right"), (_t("숨김"), "hide")], kda_now, set_kda)
         self._p_combo(f, _t("단백질 이름"), [(_t("왼쪽"), "left"), (_t("오른쪽"), "right")], s.get("protein_side", "left"),
                       lambda v: s.__setitem__("protein_side", v))
-        base = float(s["fonts"].get("protein", s.get("font_size", 8.0)))
-
-        def set_size(v):
-            for key, (_, fac) in figure.FONT_CATEGORIES.items():
-                s["fonts"][key] = round(float(v) * fac, 1)
-            s["font_size"] = float(v)
-        self._p_num(f, _t("글자 크기"), base, 4, 30, 0.5, 1, " pt", set_size)
         if any(p.get("doc") for p in s["panels"]):
             self._props_multi()
 
@@ -3502,13 +4051,13 @@ class FigureEditor(QtWidgets.QWidget):
         sd = src.get(p["doc"])
         f = self._p_box(_t("{0}  ·  {1}").format(p.get('label'), sd['tag'] if sd else _t("(닫힌 이미지)")))
         others = [(f"{m.doc_key(k)} · {d.name}", self.doc_id(d)) for k, d in enumerate(m.docs)
-                  if d.raw is not None and d is not self.doc and d.analysis.bands]
+                  if d.raw is not None and d is not self.doc and self.fig_analysis(d).bands]
 
         def set_doc(did):
             d = src[did]["doc"]
             p["doc"] = did
-            if p.get("src_row") not in [r.name for r in d.analysis.rows] and d.analysis.rows:
-                p["src_row"] = d.analysis.rows[0].name
+            if p.get("src_row") not in [r.name for r in self.fig_analysis(d).rows] and self.fig_analysis(d).rows:
+                p["src_row"] = self.fig_analysis(d).rows[0].name
                 p["label"] = f"IB: {p['src_row']}"
             p.pop("lane_map", None)
             QtCore.QTimer.singleShot(0, lambda: self.on_object_selected({"kind": "panel", "row": p["row"]}))
@@ -3528,9 +4077,11 @@ class FigureEditor(QtWidgets.QWidget):
             f.addRow(_t("레인"), lab)
         self._p_line(f, _t("라벨"), p.get("label", ""), lambda v: p.__setitem__("label", v))
         f = self._p_box("")
-        self._p_check(f, _t("밝기 범위 자동 (이 이미지만)"), p.get("auto_range", True), lambda on: p.__setitem__("auto_range", on))
-        self._p_num(f, _t("감마"), float(p.get("gamma", s["gamma"])), 0.2, 4.0, 0.05, 2, "",
-                    lambda v: p.__setitem__("gamma", float(v)))
+        self._p_brightness(f, p["doc"])
+        if figure.brightness_of(s, p["doc"]) == "auto":
+            self._p_check(f, _t("밝기 범위 자동 (이 이미지만)"), p.get("auto_range", True), lambda on: p.__setitem__("auto_range", on))
+            self._p_num(f, _t("감마"), float(p.get("gamma", s["gamma"])), 0.2, 4.0, 0.05, 2, "",
+                        lambda v: p.__setitem__("gamma", float(v)))
         self._p_num(f, _t("패널 높이"), float(p.get("height_k", 1.0)), 0.3, 4.0, 0.1, 1, " ×",
                     lambda v: p.__setitem__("height_k", float(v)))
         self._p_num(f, _t("위 여백"), int(p.get("pad_top", 0)), -500, 2000, 1, None, " px", lambda v: p.__setitem__("pad_top", int(v)))
@@ -3568,19 +4119,13 @@ class FigureEditor(QtWidgets.QWidget):
         s = self.s
         f = self._p_box(_t("마커 띠"))
         W = self.doc.raw.shape[1] if self.doc is not None and self.doc.raw is not None else 10000
-        self._p_num(f, _t("가로 시작"), int(s["strip_x0"]), 0, W, 1, None, " px", lambda v: s.__setitem__("strip_x0", int(v)))
-        self._p_num(f, _t("가로 끝"), int(s["strip_x1"]), 0, W, 1, None, " px", lambda v: s.__setitem__("strip_x1", int(v)))
+        _ = W
         self._p_num(f, _t("세로 보정"), int(s.get("strip_dy", 0)), -5000, 5000, 1, None, " px", lambda v: s.__setitem__("strip_dy", int(v)))
         self._p_num(f, _t("블롯과의 간격"), float(s.get("strip_gap_in", 0.0)) * 25.4, 0.0, 50.0, 0.5, 1, " mm",
                     lambda v: s.__setitem__("strip_gap_in", float(v) / 25.4))
         self._p_check(f, _t("반전 (어두운 ladder / 흰 배경)"), s.get("marker_invert", True), lambda on: s.__setitem__("marker_invert", on))
         self._p_check(f, _t("그림에 표시"), s.get("show_strip"), lambda on: s.__setitem__("show_strip", on))
-        b = QtWidgets.QPushButton(_t("마커 영역 자동으로 찾기"))
-        b.clicked.connect(lambda: (self.auto_strip(), self.show_props(self.selection)))
-        f.addRow(b)
-        b = QtWidgets.QPushButton(_t("마커 보며 영역 직접 정하기"))
-        b.clicked.connect(lambda: (self.right.setCurrentIndex(1), self.ref_region_btn.setChecked(True)))
-        f.addRow(b)
+        f.addRow(self._p_hint(_t("마커 영역과 크기는 메인 창 '1 마커 정의'에서 정합니다.")))
 
     def _props_kda(self, i):
         kda = sorted((k for k in self.s["kda"] if k.get("kda") not in (None, "")), key=lambda k: k["y"])
@@ -3589,13 +4134,15 @@ class FigureEditor(QtWidgets.QWidget):
         k = kda[i]
         unit = self.s.get("unit", "kDa")
         f = self._p_box(_t("크기 눈금 ({0})").format(unit))
-        self._p_num(f, _t("크기"), float(k["kda"]), 0.1, 100000.0, 1.0, 1, f" {unit}", lambda v: k.__setitem__("kda", float(v)))
-        self._p_num(f, _t("위치 y"), float(k["y"]), 0.0, 100000.0, 1.0, 0, " px", lambda v: k.__setitem__("y", float(v)))
-        self._p_combo(f, _t("눈금 위치 (전체)"), [(_t("왼쪽"), "left"), (_t("오른쪽"), "right")], self.s.get("kda_side", "left"),
-                      lambda v: self.s.__setitem__("kda_side", v))
-        b = QtWidgets.QPushButton(_t("이 눈금 삭제"))
-        b.clicked.connect(lambda: (self.s["kda"].remove(k), self.preview.select(None), self.load_from_settings(), self.show_props(None)))
-        f.addRow(b)
+        s = self.s
+        now = s.get("kda_side", "left") if s.get("show_kda") else "hide"
+
+        def set_side(v):
+            s["show_kda"] = v != "hide"
+            if v != "hide":
+                s["kda_side"] = v
+        self._p_combo(f, _t("눈금 위치 (전체)"), [(_t("왼쪽"), "left"), (_t("오른쪽"), "right"), (_t("숨김"), "hide")], now, set_side)
+        f.addRow(self._p_hint(_t("눈금 값({0} {1})과 위치는 메인 창 '1 마커 정의'에서 정합니다.").format(k["kda"], unit)))
 
     def _props_number(self, ni):
         if ni >= len(self.s.get("numbers", [])):
@@ -3626,7 +4173,7 @@ class FigureEditor(QtWidgets.QWidget):
             if od.figure is None:
                 od.figure = figure.default_settings()
             H, W = sd["signal"].shape
-            x0, y0, x1, y1 = od.figure.get("gel_crop") or figure.default_gel_crop(od.analysis, (H, W))
+            x0, y0, x1, y1 = od.figure.get("gel_box") or figure.default_gel_crop(self.fig_analysis(od), (H, W))
             if edge == "top":
                 y0 = min(max(0, y0 + d), y1 - 4)
             elif edge == "bottom":
@@ -3635,12 +4182,12 @@ class FigureEditor(QtWidgets.QWidget):
                 x0 = min(max(0, x0 + d), x1 - 4)
             else:
                 x1 = max(min(W, x1 + d), x0 + 4)
-            od.figure["gel_crop"] = [int(x0), int(y0), int(x1), int(y1)]
+            od.figure["gel_box"] = [int(x0), int(y0), int(x1), int(y1)]
             self.render()
             return
         if self.s.get("layout") == "full":
             H, W = self.doc.raw.shape
-            x0, y0, x1, y1 = self.s.get("gel_crop") or figure.default_gel_crop(self.doc.analysis, (H, W))
+            x0, y0, x1, y1 = self.s.get("gel_box") or figure.default_gel_crop(self.fig_analysis(), (H, W))
             if edge == "top":
                 y0 = min(max(0, y0 + d), y1 - 4)
             elif edge == "bottom":
@@ -3649,7 +4196,7 @@ class FigureEditor(QtWidgets.QWidget):
                 x0 = min(max(0, x0 + d), x1 - 4)
             else:
                 x1 = max(min(W, x1 + d), x0 + 4)
-            self.s["gel_crop"] = [int(x0), int(y0), int(x1), int(y1)]
+            self.s["gel_box"] = [int(x0), int(y0), int(x1), int(y1)]
             self.load_from_settings()
             self.render()
             return
@@ -3702,6 +4249,10 @@ class FigureEditor(QtWidgets.QWidget):
         if d is None or not d.measurements:
             return out
         a = d.analysis
+        for qid, name, v in self.main.quant_results(d):  # 1.6: the quantifications of the 정량 window
+            if v.size > 1:
+                v = core.group_values_on_lanes(a, d.basis, v) if d.basis else core.lanes_from_results(a, v)
+                out.append((f"quant:{qid}:{name}", _t("정량 · {0}").format(name) + (f" [{d.basis}]" if d.basis else ""), v))
         res, _ = self.main.image_results(d)
         for name, v in res.items():
             if np.size(v) > 1:
@@ -3730,15 +4281,18 @@ class FigureEditor(QtWidgets.QWidget):
             d = src[did]["doc"]
             if not d.measurements:
                 continue
-            lm = figure.panel_lane_map(self.doc.analysis, self.s, p, d.analysis)
+            lm = figure.panel_lane_map(self.fig_analysis(), self.s, p, self.fig_analysis(d),
+                                       figure.lane_pairs(self.fig_analysis(), self.doc.uid, self.fig_analysis(d), did))
             res, _ = self.main.image_results(d)
-            for name, v in res.items():
+            items = [(f"quant:{qid}:{name}", _t("정량 · {0}").format(name), v) for qid, name, v in self.main.quant_results(d)]
+            items += [(f"res:{name}", name, v) for name, v in res.items()]
+            for key, name, v in items:
                 if np.size(v) <= 1:
                     continue
                 v = np.asarray(v, float)
                 v = core.group_values_on_lanes(d.analysis, d.basis, v) if d.basis else core.lanes_from_results(d.analysis, v)
                 fig_v = np.array([v[j] if j is not None and j < v.size else np.nan for j in lm], float)
-                out.append((f"src:{did}:res:{name}", f"{src[did]['tag']} · {name}", fig_v))
+                out.append((f"src:{did}:{key}", f"{src[did]['tag']} · {name}", fig_v))
         return out
 
     def multi_sources(self):
@@ -3815,7 +4369,7 @@ class FigureEditor(QtWidgets.QWidget):
     def _number_source(self, n, cb):
         old_default = n.get("_default_label")
         n["source"] = cb.currentData()
-        label = cb.currentText().replace(" (Net, raw)", "").replace(_t("[여러 이미지] "), "")
+        label = cb.currentText().replace(" (Net, raw)", "").replace(_t("[여러 이미지] "), "").replace(_t("정량 · {0}").format(""), "")
         if not n.get("label") or n.get("label") == old_default:
             n["label"] = label
             n["_default_label"] = label
@@ -3833,7 +4387,7 @@ class FigureEditor(QtWidgets.QWidget):
             QtWidgets.QMessageBox.information(self, _t("정량 숫자"), _t("먼저 정량값이 있어야 합니다 (밴드 박스와 단백질 그룹)."))
             return
         key, label, _ = sources[0]
-        label = label.replace(" (Net, raw)", "")
+        label = label.replace(" (Net, raw)", "").replace(_t("정량 · {0}").format(""), "")
         self.s["numbers"].append({"source": key, "label": label, "_default_label": label, "pos": "bottom",
                                   "decimals": 2, "rel_lane": None})
         self.fill_numbers()
@@ -3893,7 +4447,7 @@ class FigureEditor(QtWidgets.QWidget):
         t.setPos(x_blot + 4, -30)
         pen = QtGui.QPen(QtGui.QColor("#e65100"), 1.5, Qt.DashLine)
         pen.setCosmetic(True)
-        panels, x0, x1 = figure.layout_panels(d.analysis, self.s, (H, W))
+        panels, x0, x1 = figure.layout_panels(self.fig_analysis(d), self.s, (H, W))
         for p, _, y0, y1 in panels:
             sc.addRect(x_blot + x0, y0, x1 - x0, y1 - y0, pen)
         total_w = x_blot + W
@@ -3924,17 +4478,19 @@ class FigureEditor(QtWidgets.QWidget):
     # ------------------------------------------------------------ preview / export
     def ready(self) -> bool:
         d = self.doc
-        return d is not None and d.raw is not None and bool(d.analysis.bands)
+        return d is not None and d.raw is not None and bool(self.fig_analysis(d).bands)
 
     def render(self):
         if not self.ready():
             return
         try:
             src = self.sources()
-            layout = figure.render(self.fig, self._display_source(), self.doc.analysis, self.s, self.doc.marker,
-                                   self.resolve_numbers(), sources=src)
+            layout = figure.render(self.fig, self._display_source(), self.fig_analysis(), self.s, self.doc.marker,
+                                   self.resolve_numbers(), sources=src, rgb=self.doc.rgb)
             self._report_missing(src)
+            self._set_empty(not layout.get("panels"))
             self.preview.set_layout(layout)
+            self.refresh_objects()  # 그림 안의 것 follows the figure's order (1.4.9)
             buf = io.BytesIO()
             self.fig.savefig(buf, format="png", dpi=PREVIEW_DPI, facecolor="white")
             pm = QtGui.QPixmap()
@@ -3972,7 +4528,7 @@ class FigureEditor(QtWidgets.QWidget):
         total = sum(sz)
         if total > 600:
             side = max(220, min(260, sz[0]))
-            insp = theme.INSPECTOR_W
+            insp = theme.FIGURE_INSPECTOR_W
             self.split.setSizes([side, max(200, total - side - insp), insp])
 
     def resizeEvent(self, e):
@@ -3983,10 +4539,50 @@ class FigureEditor(QtWidgets.QWidget):
     def eventFilter(self, obj, e):
         if e.type() == QtCore.QEvent.Resize and obj is self.preview_area.viewport():
             QtCore.QTimer.singleShot(0, self._show_preview)
+            if getattr(self, "empty_note", None) is not None:
+                self.empty_note.setGeometry(self.preview_area.viewport().geometry())
         return super().eventFilter(obj, e)
+
+    def is_empty(self) -> bool:
+        """every blot is unticked in 그림에 넣을 블롯 (nothing to draw or export)."""
+        return bool(getattr(self, "_empty", False))
+
+    def _set_empty(self, empty: bool):
+        """Over the preview: a note that no blot is in the figure; Figure image export is off."""
+        self._empty = empty
+        if empty and getattr(self, "empty_note", None) is None:
+            w = QtWidgets.QWidget(self.preview_area)
+            w.setObjectName("figEmptyNote")
+            w.setAttribute(Qt.WA_StyledBackground, True)
+            w.setStyleSheet("QWidget#figEmptyNote { background: palette(window); }")
+            lay = QtWidgets.QVBoxLayout(w)
+            lay.addStretch(2)
+            icon = QtWidgets.QLabel("▭")
+            icon.setStyleSheet("font-size: 40px; color: #aeaeb2;")
+            head = QtWidgets.QLabel(_t("그림에 넣은 블롯이 없어요"))
+            head.setStyleSheet("font-size: 17px; font-weight: 700;")
+            body = QtWidgets.QLabel(_t("왼쪽 ‘그림에 넣을 블롯’에서 블롯을 체크하면 다시 나타납니다.\n"
+                                       "레인 이름·그룹 층·글자 설정은 그대로 남아 있어요."))
+            theme.hint(body)
+            for x in (icon, head, body):
+                x.setAlignment(Qt.AlignCenter)
+                lay.addWidget(x)
+            lay.addStretch(3)
+            self.empty_note = w
+        note = getattr(self, "empty_note", None)
+        if note is not None:
+            note.setGeometry(self.preview_area.viewport().geometry())
+            note.setVisible(empty)
+            if empty:
+                note.raise_()
+        if getattr(self, "image_menu", None) is not None:
+            self.image_menu.setEnabled(not empty)
 
     def export(self, fmt: Optional[str] = None):
         if not self.ready():
+            return
+        if self.is_empty():
+            self.status(_t("그림에 넣은 블롯이 없어요. 왼쪽에서 블롯을 체크하세요"))
             return
         m = self.main
         fmt = fmt or m.prefs['export'].get('image_format', 'png')
@@ -4051,44 +4647,48 @@ class FigureWindow(QtWidgets.QMainWindow):
         self.setProperty("hig_titlebar", True)
         self.setProperty("hig_glass", glass.prepare(self))
         from .ui import controls
+        from .ui import theme as _theme
 
         self.main = main
         self.editor = editor
         self.setWindowTitle("Figure")
         self.resize(1440, 900)
-        tb = QtWidgets.QToolBar("Figure")
-        tb.setMovable(False)
-        self.addToolBar(Qt.TopToolBarArea, tb)
-        self.setUnifiedTitleAndToolBarOnMac(True)
-        self.sub = QtWidgets.QLabel()
-        from .ui import theme as _theme
+        # 1.5.5: one top row (on macOS the title bar itself, beside the traffic lights)
+        from .ui.hig_widgets import TopBar, capsule_button
 
-        _theme.hint(self.sub)
-        tb.addWidget(self.sub)
-        sp = QtWidgets.QWidget()
-        sp.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Preferred)
-        tb.addWidget(sp)
+        self.topbar = TopBar()
+        self.sub = self.topbar.title
         self.layout_seg = controls.Segmented([("rows", _t("레인별 자르기")), ("full", "Full blot")])
         self.layout_seg.changed.connect(self.set_layout)
-        tb.addWidget(self.layout_seg)
-        sp = QtWidgets.QWidget()
-        sp.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Preferred)
-        tb.addWidget(sp)
-        b = QtWidgets.QToolButton()
-        b.setText(_t("내보내기"))
+        self.topbar.set_centre(self.layout_seg)
+        b = capsule_button(_t("내보내기"))
         b.setPopupMode(QtWidgets.QToolButton.InstantPopup)
         m = QtWidgets.QMenu(b)
         im = m.addMenu(_t("Figure 이미지"))
+        editor.image_menu = im  # off while no blot is in the figure
         for ext, name in (("png", "PNG"), ("tif", "TIFF"), ("pdf", "PDF"), ("svg", "SVG")):
             im.addAction(f"{name}…", lambda ext=ext: editor.export(fmt=ext))
         m.addAction(_t("Figure에 쓰인 데이터 (CSV)…"), main.export_figure_numbers)
         m.addSeparator()
         m.addAction(_t("여러 개 골라서 내보내기…"), main.open_export_dialog).setShortcut("Ctrl+E")
         b.setMenu(m)
-        tb.addWidget(b)
+        self.export_btn = b
+        self.topbar.add_trailing(b)
         editor.setObjectName("hig_floor")  # the window's base around the preview and properties boxes
         editor.setAttribute(Qt.WA_StyledBackground, True)
-        self.setCentralWidget(editor)
+        g = _theme.BOX_GAP
+        editor.split.setContentsMargins(0, 0, g, g)  # the top row above is the gap: boxes start right under it
+        central = QtWidgets.QWidget()
+        cl = QtWidgets.QVBoxLayout(central)
+        cl.setContentsMargins(0, 0, 0, 0)
+        cl.setSpacing(0)
+        cl.addWidget(self.topbar)
+        cl.addWidget(editor, 1)
+        self.setCentralWidget(central)
+
+    def set_titlebar(self, height, lights_end):
+        """glass.unify_titlebar (macOS): the top row is the title bar, after the lights."""
+        self.topbar.set_titlebar(height, lights_end)
 
     def set_layout(self, kind):
         self.editor.w_layout.setCurrentIndex(max(0, self.editor.w_layout.findData(kind)))

@@ -33,6 +33,19 @@ iconutil -c icns "$ICONSET" -o build/BlotProfiler.icns
 # App bundle
 pyinstaller --noconfirm --clean --distpath dist --workpath build/pyinstaller packaging/blot_profiler.spec
 
+# 1.5.5: mark the launcher as built with the macOS 26 SDK (minimum OS unchanged), so macOS
+# Tahoe draws its own toolbar-window chrome: traffic lights 14 / 23 and window corner 26
+# (design system RegionLayout 「신호등 위치」). Older SDK marks get the old frame (lights 20 apart,
+# corner 12). Skipped when vtool is missing.
+EXE="dist/$APP_NAME.app/Contents/MacOS/$APP_NAME"
+if command -v vtool >/dev/null 2>&1 && [ -f "$EXE" ]; then
+  MINOS=$(vtool -show-build "$EXE" 2>/dev/null | awk '/minos/ {print $2; exit}')
+  if [ -n "$MINOS" ]; then
+    vtool -set-build-version macos "$MINOS" 26.0 -replace -output "$EXE.sdk26" "$EXE" \
+      && chmod +x "$EXE.sdk26" && mv "$EXE.sdk26" "$EXE" && echo "SDK mark 26.0 (minos $MINOS)"
+  fi
+fi
+
 # Ad-hoc sign so macOS lets the app start on this machine
 codesign --force --deep --sign - "dist/$APP_NAME.app" || true
 

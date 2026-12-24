@@ -197,6 +197,7 @@ def icon_dir(scheme: str) -> Path:
 
 # macOS tahoe style (components/MacOSStyle): concentric radii
 R_CAPSULE = CTL // 2  # buttons, chips, segmented controls
+R_SEG = CTL // 2 - 1  # 1.5.5: segmented track a capsule (was 8); its pills 3 less (concentric, inset 2 + border 1)
 R_FIELD = 8
 R_VALUE = 6
 R_ROW = 10  # selected row in the sidebar list
@@ -250,8 +251,8 @@ QWidget#hig_inspector {{ background: {region('inspector')}; border-radius: {them
     border: 1px solid {edge}; }}
 QToolBar {{ background: {region('sidebar')}; border: none; spacing: 6px; padding: 4px 8px; }}
 /* segmented control (macOS tahoe): one capsule track, the chosen segment a raised pill */
-QWidget#hig_segment {{ background: {tint('label', 0.07 if s == 'light' else 0.14)}; border-radius: 8px; }}
-QWidget#hig_segment QPushButton {{ background: transparent; border: 1px solid transparent; border-radius: 6px;
+QWidget#hig_segment {{ background: {tint('label', 0.07 if s == 'light' else 0.14)}; border-radius: {R_SEG}px; }}
+QWidget#hig_segment QPushButton {{ background: transparent; border: 1px solid transparent; border-radius: {R_SEG - 3}px;
     min-height: {CTL - 6}px; padding: 0 12px; font-weight: 500; color: {c('label')}; }}
 QWidget#hig_segment QPushButton:hover {{ background: {tint('label', 0.05)}; }}
 QWidget#hig_segment QPushButton:checked {{ background: {seg_on}; color: {c('label')}; font-weight: 600;
@@ -330,6 +331,18 @@ QToolButton:hover {{ background: {c('fill-tertiary')}; }}
 QToolButton:pressed {{ background: {c('fill')}; }}
 QToolButton:checked {{ background: {accent}; }}
 QToolButton:focus {{ border-color: {tint('blue', 0.45)}; }}
+/* 1.5.5 top row (RegionLayout 신호등 위치): the window floor, a bold name, filled capsule buttons */
+QWidget#hig_topbar {{ background: {region('sidebar')}; border: none; }}
+QLabel#hig_topbar_title {{ font-size: 13px; font-weight: 600; color: {c('label')}; background: transparent; }}
+QToolButton#hig_capsule_btn {{
+    min-height: {CTL - 4}px; padding: 0 14px; border: 2px solid transparent; border-radius: {R_CAPSULE - 1}px;
+    background: {c('fill')}; color: {c('label')}; font-weight: 500;
+}}
+QToolButton#hig_capsule_btn:hover {{ background: {more('fill', 0.08)}; }}
+QToolButton#hig_capsule_btn:pressed {{ background: {more('fill', 0.18)}; }}
+QToolButton#hig_capsule_btn[popupMode="2"] {{ padding-right: 26px; }}
+QToolButton#hig_capsule_btn::menu-indicator {{ image: {url('down')}; subcontrol-origin: padding;
+    subcontrol-position: right center; right: 10px; width: 10px; height: 7px; }}
 /* toolbar capsule (hig-glass-capsule): icon buttons float on one capsule */
 QWidget#hig_capsule {{
     background: {tint('background', 0.62)}; border: 1px solid {line};

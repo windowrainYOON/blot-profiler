@@ -311,9 +311,47 @@ class PaneSplitter(QSplitter):
         g = theme.BOX_GAP
         self.setContentsMargins(0, g, g, g)
         self.setAutoFillBackground(False)
+        self._fitting = False
+        self.splitterMoved.connect(lambda *_: self.fit_panes())
 
     def createHandle(self):
         return _PaneHandle(self.orientation(), self)
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        self.fit_panes()
+
+    def showEvent(self, e):
+        super().showEvent(e)
+        self.fit_panes()
+
+    def fit_panes(self):
+        """1.5.4: each side pane gets exactly the width it may have (a fixed inspector its
+        fixed width, the sidebar within its min/max), and the canvas (pane 1) all the rest,
+        so the inspector sits against the window's right edge with no empty strip beside it."""
+        n = self.count()
+        if self._fitting or n < 2:
+            return
+        sizes = self.sizes()
+        total = sum(sizes)
+        if total <= 0:
+            return
+        new = list(sizes)
+        for i in range(n):
+            if i == 1:
+                continue
+            w = self.widget(i)
+            lo = max(w.minimumWidth(), 0)
+            hi = w.maximumWidth()
+            new[i] = min(max(sizes[i], lo), hi)
+        rest = total - sum(v for i, v in enumerate(new) if i != 1)
+        new[1] = max(self.widget(1).minimumWidth(), rest)
+        if new != sizes:
+            self._fitting = True
+            try:
+                self.setSizes(new)
+            finally:
+                self._fitting = False
 
 
 class RegionShade(QWidget):
@@ -363,3 +401,50 @@ def inspector(tabs: ChipTabs) -> QWidget:
     lay.addWidget(tabs.chips)
     lay.addWidget(tabs, 1)
     return pane
+
+
+class TopBar(QWidget):
+    """1.5.5: the window's one top row (RegionLayout 「신호등 위치」): on macOS it is the
+    title-bar row itself (height 52 with the Tahoe traffic lights 14/23 at y 26), its
+    content starts after the lights; elsewhere an ordinary 44 row under the system title
+    bar.  [title] … [centre] … [trailing capsules], everything centred on the row."""
+
+    HEIGHT = 44  # without the macOS title bar (Windows, tests)
+    PAD = 10  # window edge ↔ first / last item (region-box-gap)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        from PySide6.QtWidgets import QHBoxLayout, QLabel  # noqa: PLC0415
+
+        self.setObjectName('hig_topbar')
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.setFixedHeight(self.HEIGHT)
+        self.lay = QHBoxLayout(self)
+        self.lay.setContentsMargins(self.PAD, 0, self.PAD, 0)
+        self.lay.setSpacing(6)  # gap-tight
+        self.title = QLabel()
+        self.title.setObjectName('hig_topbar_title')
+        self.lay.addWidget(self.title, 0, Qt.AlignmentFlag.AlignVCenter)
+        self.lay.addStretch(1)
+        self._centre_at = self.lay.count()
+        self.lay.addStretch(1)
+
+    def set_centre(self, w: QWidget):
+        self.lay.insertWidget(self._centre_at, w, 0, Qt.AlignmentFlag.AlignVCenter)
+
+    def add_trailing(self, w: QWidget):
+        self.lay.addWidget(w, 0, Qt.AlignmentFlag.AlignVCenter)
+
+    def set_titlebar(self, height: int, lights_end: int):
+        """Called by glass.unify_titlebar: this row is now the macOS title bar."""
+        self.setFixedHeight(height)
+        self.lay.setContentsMargins(lights_end + 14, 0, self.PAD, 0)
+
+
+def capsule_button(text: str) -> QToolButton:
+    """A filled capsule button for the top row (내보내기, 측정 다시 하기)."""
+    b = QToolButton()
+    b.setObjectName('hig_capsule_btn')
+    b.setText(text)
+    b.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
+    return b

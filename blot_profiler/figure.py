@@ -37,6 +37,8 @@ FIGURE_DEFAULTS = {
     "lo_pct": 0.5,  # display contrast: percentile shown as white
     "hi_pct": 99.8,  # percentile shown as black
     "gamma": 1.0,
+    "own_off": False,  # this image's own blot(s) left out (its lanes still place the others)
+    "brightness": {},  # 1.5.7: per blot ("__own__" or another image's id): "raw" (default) or "auto"
     "per_panel": True,  # contrast per panel (else one for the whole image)
     "use_corrected": False,  # show the background-corrected image
     "frame_lw": 0.8,
@@ -62,7 +64,7 @@ FIGURE_DEFAULTS = {
     "lane_match": "name",  # multi-blot: other images' lanes by lane name ("name") or position ("order")
     "show_src": True,  # multi-blot: small grey source tag (I1, I2 …) under each protein name
     "layout": "rows",  # "rows": one crop per protein (western) · "full": the whole gel as one panel (DNA gel)
-    "gel_crop": None,  # [x0, y0, x1, y1] of the full-gel panel (None = around all bands)
+    "gel_box": None,  # [x0, y0, x1, y1] of the full-gel panel (None = the whole selected blot region)
     "gel_label": "",  # text left of the full-gel panel
     "unit": "kDa",  # ladder unit shown next to the ticks' title ("kDa" or "bp")
     # "fonts" (size per text category), "tiers" (header rows) and "overrides"
@@ -108,6 +110,7 @@ def sync_settings(s: dict, a: core.Analysis, shape) -> dict:
     """
     for k, v in FIGURE_DEFAULTS.items():
         s.setdefault(k, copy.deepcopy(v))
+    s.pop("gel_crop", None)  # 1.5.1: the old band-trimmed Full blot crop (see default_gel_crop)
     prev = s.get("panels", [])
     old = {p["row"]: p for p in prev if not p.get("doc")}
     panels = []
@@ -159,6 +162,20 @@ def _stretch(img: np.ndarray, lo_pct: float, hi_pct: float, gamma: float, ref: O
     return x
 
 
+def brightness_of(s: dict, did: Optional[str] = None) -> str:
+    """How a blot is shown (1.5.7): "raw" = the original intensities, one straight line from the
+    image's weakest to strongest pixel for every panel (the default); "auto" = contrast stretched
+    by percentiles (lo_pct/hi_pct, gamma)."""
+    return (s.get("brightness") or {}).get(did or "__own__", "raw")
+
+
+def _raw(img: np.ndarray, whole: np.ndarray) -> np.ndarray:
+    """Original look: 0 = the weakest pixel of the whole blot image, 1 = its strongest; linear."""
+    ok = whole[np.isfinite(whole)]
+    lo, hi = (float(ok.min()), float(ok.max())) if ok.size else (0.0, 1.0)
+    return np.clip((img - lo) / max(hi - lo, 1e-12), 0.0, 1.0)
+
+
 def _text_w(text: str, fs: float) -> float:
     """Rough text width in inches (good enough for layout)."""
     longest = max((len(t) for t in text.split("\n")), default=0)
@@ -189,15 +206,11 @@ GEL_ROW = "__gel__"
 
 
 def default_gel_crop(a: core.Analysis, shape) -> List[int]:
-    """Around every band box, with a margin of a band pitch."""
-    H, W = shape
-    boxes = [b.box(a.rows) for b in a.bands]
-    x0 = min(x for x, _, _, _ in boxes)
-    x1 = max(x + w for x, _, w, _ in boxes)
-    y0 = min(y for _, y, _, _ in boxes)
-    y1 = max(y + h for _, y, _, h in boxes)
-    m = int(0.05 * max(x1 - x0, y1 - y0)) + 10
-    return [max(0, x0 - m), max(0, y0 - m), min(W, x1 + m), min(H, y1 + m)]
+    """1.5.1: the whole blot region the user selected (the image as rotated / tilt-corrected),
+    not just around the band boxes.  Until 1.5.0 the crop was kept under "gel_crop" and was
+    trimmed around the bands; that key is no longer read, so old projects show the whole region."""
+    H, W = shape[:2]
+    return [0, 0, int(W), int(H)]
 
 
 def layout_panels(a: core.Analysis, s: dict, shape, sources: Optional[dict] = None):
@@ -207,13 +220,13 @@ def layout_panels(a: core.Analysis, s: dict, shape, sources: Optional[dict] = No
     multi-blot figure takes panels from; without it those panels are left out."""
     H, W = shape
     if s.get("layout") == "full":
-        x0, y0, x1, y1 = s.get("gel_crop") or default_gel_crop(a, shape)
+        x0, y0, x1, y1 = s.get("gel_box") or default_gel_crop(a, shape)
         x0, x1 = max(0, int(x0)), min(W, int(x1))
         y0, y1 = max(0, int(y0)), min(H, int(y1))
         if x1 - x0 < 4 or y1 - y0 < 4:
             x0, y0, x1, y1 = default_gel_crop(a, shape)
         own_at = next((i for i, p in enumerate(s.get("panels", [])) if not p.get("doc")), -1)
-        out = [({"row": GEL_ROW, "label": s.get("gel_label", ""), "show": True, "at": own_at}, -1, y0, y1)]
+        out = [] if s.get("own_off") else [({"row": GEL_ROW, "label": s.get("gel_label", ""), "show": True, "at": own_at}, -1, y0, y1)]
         out += _foreign_gels(s, sources)
         out.sort(key=lambda it: it[0]["at"])  # 1.4.8: the images in the order of their panels (draggable)
         return out, x0, x1
@@ -239,7 +252,7 @@ def _foreign_gels(s: dict, sources: Optional[dict]):
             continue
         sa, (sh, sw) = src["analysis"], src["signal"].shape
         fs = src.get("figure") or {}
-        crop = fs.get("gel_crop") or default_gel_crop(sa, (sh, sw))
+        crop = fs.get("gel_box") or default_gel_crop(sa, (sh, sw))
         y0, y1 = max(0, int(crop[1])), min(sh, int(crop[3]))
         if y1 - y0 < 4:
             _, y0, _, y1 = default_gel_crop(sa, (sh, sw))
@@ -263,7 +276,7 @@ def _foreign_full_names(s: dict, did: str, sa: core.Analysis):
 
 def _full_blot_names(a: core.Analysis, s: dict):
     """Full blot of a Western: (panel settings, y) of each shown protein, to label its height."""
-    if a.ladder_row:  # a DNA gel: rows are band positions, not proteins
+    if a.ladder_row or s.get("own_off"):  # a DNA gel: rows are band positions, not proteins
         return []
     names = {r.name: i for i, r in enumerate(a.rows)}
     out = []
@@ -307,7 +320,7 @@ def panel_rows(a: core.Analysis, s: dict, height: int, sources: Optional[dict] =
                 out.append((p, ri, y0, y1))
             continue
         ri = names.get(p["row"])
-        if ri is None or not p.get("show", True):
+        if ri is None or not p.get("show", True) or s.get("own_off"):
             continue
         ext = _row_extent(a, ri)
         if ext is None:
@@ -376,7 +389,7 @@ def fill_texts(pattern: str, n: int, below: Optional[List[str]] = None) -> List[
 
 
 def default_tier(kind: str, n_lanes: int = 0, pattern: str = "dash") -> dict:
-    t = {"kind": kind, "condition": "", "cond_side": "left", "rotation": 0, "italic": False}
+    t = {"kind": kind, "condition": "", "cond_side": "left", "rotation": 0, "italic": False, "pos": "top"}
     if kind == "lanes":
         t["texts"] = fill_texts(pattern, n_lanes)
         t["condition"] = "Condition"
@@ -460,8 +473,33 @@ def match_lanes(a: core.Analysis, src: core.Analysis, how: str = "name") -> List
     return out
 
 
-def panel_lane_map(a: core.Analysis, s: dict, p: dict, src: core.Analysis) -> List[Optional[int]]:
-    return p.get("lane_map") or match_lanes(a, src, s.get("lane_match", "name"))
+def panel_lane_map(a: core.Analysis, s: dict, p: dict, src: core.Analysis,
+                   pairs: Optional[List[Tuple[int, int]]] = None) -> List[Optional[int]]:
+    """Source lane of every figure column: the panel's own map, else linked lanes (1.5.0), else
+    lanes matched by name or order."""
+    if p.get("lane_map"):
+        return p["lane_map"]
+    if pairs:
+        by_own = dict(pairs)
+        return [by_own.get(i) for i in range(a.n_lanes)]
+    return match_lanes(a, src, s.get("lane_match", "name"))
+
+
+def lane_pairs(a: core.Analysis, a_uid: Optional[str], b: core.Analysis, b_uid: Optional[str]) -> List[Tuple[int, int]]:
+    """Linked lanes of two blots (1.5.0, lanes loaded from another blot): [(lane of a, lane of b)].
+
+    b linked to a, a linked to b, or both linked to the same third blot; [] when not linked."""
+    la, lb = a.lane_link or {}, b.lane_link or {}
+    shift = None  # lane of b = lane of a + shift
+    if b_uid and la.get("doc") == b_uid:
+        shift = int(la.get("start", 0))
+    elif a_uid and lb.get("doc") == a_uid:
+        shift = -int(lb.get("start", 0))
+    elif la.get("doc") and la.get("doc") == lb.get("doc"):
+        shift = int(la.get("start", 0)) - int(lb.get("start", 0))
+    if shift is None:
+        return []
+    return [(i, i + shift) for i in range(a.n_lanes) if 0 <= i + shift < b.n_lanes]
 
 
 def lane_pitch(a: core.Analysis) -> float:
@@ -469,12 +507,14 @@ def lane_pitch(a: core.Analysis) -> float:
     return float(np.median(np.diff(sorted(c)))) if len(c) > 1 else 0.0
 
 
-def foreign_place(src_a: core.Analysis, own_centres) -> Tuple[float, float, float, float]:
+def foreign_place(src_a: core.Analysis, own_centres, pairs=None) -> Tuple[float, float, float, float]:
     """How a blot from another image sits under this figure's lanes (never cut per lane).
 
     1.4.8: it is scaled so its lane spacing equals this figure's, with its aspect ratio kept
     (the same factor across and down), and moved sideways so its first and last lanes sit as
     near as they can to this figure's first and last lanes.
+    1.5.0: with linked lanes (``pairs`` of (own lane, source lane), see ``lane_pairs``) it is moved
+    so the linked lanes sit under their own lanes instead.
     Returns (f, offset, a, b): own x = f * source x + offset; the source's lane span is [a, b)."""
     own = sorted(c for c in own_centres if np.isfinite(c))
     src = sorted(c for c in lane_centres(src_a) if np.isfinite(c))
@@ -486,18 +526,24 @@ def foreign_place(src_a: core.Analysis, own_centres) -> Tuple[float, float, floa
         if sp > 0 and op > 0:
             f = float(min(5.0, max(0.2, op / sp)))
     off = (own[0] + own[-1]) / 2.0 - f * (src[0] + src[-1]) / 2.0
+    if pairs:
+        oc, sc = list(own_centres), lane_centres(src_a)
+        d = [oc[i] - f * sc[j] for i, j in pairs
+             if i < len(oc) and j < len(sc) and np.isfinite(oc[i]) and np.isfinite(sc[j])]
+        if d:
+            off = float(np.mean(d))
     pitch = float(np.median(np.diff(src))) if len(src) > 1 else (
         float(np.median(np.diff(own))) / f if len(own) > 1 else 20.0)
     return f, off, src[0] - pitch / 2.0, src[-1] + pitch / 2.0
 
 
 def foreign_shifted(src_sig: np.ndarray, src_a: core.Analysis, y0: int, y1: int, own_centres,
-                    x0px: int, x1px: int, span=None):
+                    x0px: int, x1px: int, span=None, pairs=None):
     """The other image's rows y0:y1 as one piece, scaled and moved by ``foreign_place``, on this
     figure's columns x0px:x1px; its rows are scaled by the same factor (aspect ratio kept).
     Columns outside its lane span (or ``span``, in source pixels) are NaN.
     Returns (image, frame start, frame end in this figure's pixels, factor)."""
-    f, off, a, b = foreign_place(src_a, own_centres)
+    f, off, a, b = foreign_place(src_a, own_centres, pairs)
     if span is not None:  # Full blot: the other image's whole-blot crop instead of its lane span
         a, b = span
     width = max(1, x1px - x0px)
@@ -517,8 +563,72 @@ def foreign_shifted(src_sig: np.ndarray, src_a: core.Analysis, y0: int, y1: int,
     return out, lo * f + off, hi * f + off, f
 
 
+def stack_sequence(s: dict, rows: List[str], numbers: Optional[List[dict]] = None) -> List[Tuple[str, object]]:
+    """The figure from top to bottom (1.4.9): ("tier", tier index), ("num", (i, number row)) and
+    ("panel", row name), for the shown panel ``rows`` in their order.
+
+    A tier's ``pos`` (like a number row's) is "top", "above:<row>", "below:<row>" or "bottom";
+    a tier whose panel is not shown stays on top.  Around one panel: tiers, number rows, the
+    panel, number rows, tiers."""
+    tiers = s.get("tiers", [])
+    numbers = list(enumerate(numbers or []))
+    shown = set(rows)
+
+    def tpos(t):
+        p = str(t.get("pos") or "top")
+        return p if p in ("top", "bottom") or p.split(":", 1)[-1] in shown else "top"
+
+    def npos(n):
+        p = str(n.get("pos") or "bottom")
+        return p if p in ("top", "bottom") or p.split(":", 1)[-1] in shown else "bottom"
+
+    # a tier taken out of the figure ("off": the lane names) is not in the stack
+    T = lambda p: [("tier", ti) for ti, t in enumerate(tiers) if tpos(t) == p and not t.get("off")]  # noqa: E731
+    N = lambda p: [("num", (i, n)) for i, n in numbers if npos(n) == p]  # noqa: E731
+    seq = T("top") + N("top")
+    for r in rows:
+        seq += T(f"above:{r}") + N(f"above:{r}") + [("panel", r)] + N(f"below:{r}") + T(f"below:{r}")
+    return seq + N("bottom") + T("bottom")
+
+
+def stack_positions(order: List[Tuple[str, object]]) -> List[Optional[str]]:
+    """``pos`` of every tier and number row for a top-to-bottom ``order`` of ("tier", …),
+    ("num", …) and ("panel", row) (a drag in 그림 안의 것 or on the canvas); None for panels.
+    Between two panels, number rows before the first tier stay under the upper panel; tiers and
+    the rest go above the lower panel.  Before the first panel: "top"; after the last: "bottom"
+    (number rows right under the last panel: "below:<it>")."""
+    out: List[Optional[str]] = [None] * len(order)
+    prev_panel = None
+    gap: List[int] = []
+
+    def flush(next_panel):
+        seen_tier = False
+        for i in gap:
+            kind = order[i][0]
+            seen_tier = seen_tier or kind == "tier"
+            first_nums = kind == "num" and not seen_tier
+            if prev_panel is None:
+                pos = "top"
+            elif next_panel is None:
+                pos = f"below:{prev_panel}" if first_nums else "bottom"
+            else:
+                pos = f"below:{prev_panel}" if first_nums else f"above:{next_panel}"
+            out[i] = pos
+
+    for i, (kind, ident) in enumerate(order):
+        if kind == "panel":
+            flush(ident)
+            gap = []
+            prev_panel = ident
+        else:
+            gap.append(i)
+    flush(None)
+    return out
+
+
 def render(fig, signal: np.ndarray, a: core.Analysis, s: dict, marker: Optional[np.ndarray] = None,
-           numbers: Optional[List[dict]] = None, sources: Optional[dict] = None, preview: bool = False) -> dict:
+           numbers: Optional[List[dict]] = None, sources: Optional[dict] = None, preview: bool = False,
+           rgb: Optional[np.ndarray] = None) -> dict:
     """Draw the figure into the matplotlib ``fig`` (it is cleared and resized).
 
     ``numbers`` are resolved number rows: ``{label, texts (one per lane), pos}``
@@ -528,6 +638,7 @@ def render(fig, signal: np.ndarray, a: core.Analysis, s: dict, marker: Optional[
 
     ``sources`` are the other open images for panels taken from them (multi-blot figure);
     ``preview`` adds their grey source tags (I1, I2 …), which are never exported.
+    ``rgb`` (and ``sources[..]["rgb"]``): a colour picture is shown in its own colours (uint8 RGB).
     """
     from matplotlib.backends.backend_agg import FigureCanvasAgg
 
@@ -567,7 +678,12 @@ def render(fig, signal: np.ndarray, a: core.Analysis, s: dict, marker: Optional[
         keeps its own marker strip and kDa ticks (1.4.7: also the other images in the figure)."""
         if p.get("doc"):
             src_d = (sources or {}).get(p["doc"]) or {}
-            return src_d.get("marker"), src_d.get("figure") or {}
+            fs_ = src_d.get("figure") or {}
+            if fs_.get("marker_in_blot"):  # 1.5.2: the marker lane of that blot itself
+                return src_d.get("signal"), {**fs_, "marker_invert": True}
+            return src_d.get("marker"), fs_
+        if s.get("marker_in_blot"):
+            return signal, {**s, "marker_invert": True}
         return marker, s
 
     def strip_of(p):  # this figure's switch turns every image's strip on or off
@@ -584,6 +700,12 @@ def render(fig, signal: np.ndarray, a: core.Analysis, s: dict, marker: Optional[
 
     own_c = lane_centres(a)
     _fac = {}
+    own_uid = (sources or {}).get("__own__", {}).get("uid")
+
+    def pairs_of(did):
+        """Lanes linked to another image's (1.5.0)."""
+        sd = (sources or {}).get(did)
+        return lane_pairs(a, own_uid, sd["analysis"], did) if sd else []
 
     def fac(p):
         """Size factor of a panel's blot: 1 for this image; another image's blot is scaled to
@@ -623,7 +745,7 @@ def render(fig, signal: np.ndarray, a: core.Analysis, s: dict, marker: Optional[
     for i, n in enumerate(numbers):
         left_items.append(_text_w(n["label"], fsize(f"numlabel:{i}", "number")))
     for ti, t in enumerate(tiers):
-        if t.get("condition"):
+        if t.get("condition") and not t.get("off"):
             w_ = _text_w(str(t["condition"]).replace("|", "\n"), fsize(f"cond:{ti}", "cond"))
             (left_items if t.get("cond_side", "left") == "left" else right_items).append(w_)
     label_w = (max(left_items) + 0.1) if left_items else 0.04
@@ -653,7 +775,7 @@ def render(fig, signal: np.ndarray, a: core.Analysis, s: dict, marker: Optional[
             return gap
         return gap + (image_gap if (prev_p.get("doc") or "") != (p.get("doc") or "") else 0.0)
 
-    # header tier heights
+    # tier heights
     bar_gap, bar_lw = 0.035, float(s.get("group_bar_lw", 2.2))
     tier_h = []
     for ti, t in enumerate(tiers):
@@ -664,33 +786,41 @@ def render(fig, signal: np.ndarray, a: core.Analysis, s: dict, marker: Optional[
         else:
             hs = [_text_h(str(g["text"]).replace("|", "\n"), fsize(f"group:{ti}:{gi}", "group"), rot)
                   for gi, g in enumerate(t.get("groups", [])) if g.get("text")]
-            h = (max(hs) if hs else 0.0) + 2 * bar_gap + 0.02
+            # 1.4.9: an empty group tier keeps one line of room (a blank space until it is deleted)
+            h = (max(hs) if hs else fonts["group"] * 1.2 / 72.0) + 2 * bar_gap + 0.02
         ch = _text_h(str(t.get("condition", "")).replace("|", "\n"), fsize(f"cond:{ti}", "cond"), 0) if t.get("condition") else 0
         tier_h.append(max(h, ch + 0.02))
-    header_h = sum(tier_h) + 0.04
     num_h = fonts["number"] * 1.3 / 72.0
 
-    # vertical sequence: number rows and panels
-    seq = [("num", (i, n)) for i, n in enumerate(numbers) if n.get("pos") == "top"]
-    for item in panels:
-        name = item[0]["row"]
-        seq += [("num", (i, n)) for i, n in enumerate(numbers) if n.get("pos") == f"above:{name}"]
-        seq.append(("panel", item))
-        seq += [("num", (i, n)) for i, n in enumerate(numbers) if n.get("pos") == f"below:{name}"]
-    shown = {p["row"] for p, *_ in panels}
-    seq += [("num", (i, n)) for i, n in enumerate(numbers)
-            if n.get("pos") == "bottom" or (n.get("pos", "").split(":", 1)[-1] not in shown and n.get("pos") != "top")]
+    seq = stack_sequence(s, [it[0]["row"] for it in panels], numbers)
+    by_row = {it[0]["row"]: it for it in panels}
+    seq = [(k, by_row[v] if k == "panel" else v) for k, v in seq]
+
+    def step(prev, kind):
+        """Room between two neighbours of the vertical stack."""
+        if prev is None:
+            return 0.0
+        if prev == "tier":
+            return 0.0 if kind == "tier" else 0.04
+        if kind == "tier":
+            return 0.03 if prev == "panel" else 0.02
+        if kind == "num":
+            return 0.02 if prev == "panel" else 0.0
+        return 0.02 if prev == "num" else 0.0  # a panel after a number row (panel after panel: panel_gap)
+
     body = 0.0
     prev = None
     prev_p = None
     for kind, it in seq:
         if kind == "panel":
-            body += (panel_gap(prev_p, it[0]) if prev == "panel" else 0.02 if prev == "num" else 0.0) + panel_h(it)
+            body += (panel_gap(prev_p, it[0]) if prev == "panel" else step(prev, kind)) + panel_h(it)
             prev_p = it[0]
+        elif kind == "tier":
+            body += step(prev, kind) + tier_h[it]
         else:
-            body += num_h + (0.02 if prev == "panel" else 0.0)
+            body += step(prev, kind) + num_h
         prev = kind
-    total_h = 0.04 + header_h + body + 0.04
+    total_h = 0.04 + body + 0.04
     fig.set_size_inches(total_w, total_h)
     tr = fig.dpi_scale_trans
     arts = []
@@ -727,29 +857,35 @@ def render(fig, signal: np.ndarray, a: core.Analysis, s: dict, marker: Optional[
             return text(key, cat, label_x, y, t, ha="right", va="center", **kw)
         return text(key, cat, right_x, y, t, ha="left", va="center", **kw)
 
-    # ---- header tiers
-    y = 0.04
+    # ---- tiers (1.4.9: anywhere in the stack; under a blot they hang upside down: bar on top)
     layout["tiers"] = []
     layout["bars"] = []
-    for ti, (t, h) in enumerate(zip(tiers, tier_h)):
-        layout["tiers"].append({"ti": ti, "kind": t["kind"], "y0": y, "y1": y + h, "auto": bool(t.get("auto"))})
+    layout["nums"] = []
+
+    def draw_tier(ti, y):
+        t, h = tiers[ti], tier_h[ti]
+        pos = str(t.get("pos") or "top")
+        down = pos == "bottom" or pos.startswith("below:")
+        layout["tiers"].append({"ti": ti, "kind": t["kind"], "y0": y, "y1": y + h, "auto": bool(t.get("auto")),
+                                "pos": pos, "down": down, "empty": t["kind"] == "groups" and not t.get("groups")})
         rot = float(t.get("rotation", 0))
         style = "italic" if t.get("italic") else "normal"
         bottom = y + h
+        va = "top" if down else "bottom"
         if t["kind"] == "lanes":
-            base = bottom - 0.02
+            base = y + 0.02 if down else bottom - 0.02
             for li, (x, tx) in enumerate(zip(xs, tier_texts(s, t))):
                 if not np.isfinite(x) or not tx:
                     continue
                 if rot:
-                    text(f"lane:{ti}:{li}", "lane", x, base, tx.replace("|", "\n"), ha="left", va="bottom",
-                         rotation=rot, rotation_mode="anchor", linespacing=1.1, style=style)
+                    text(f"lane:{ti}:{li}", "lane", x, base, tx.replace("|", "\n"), ha="left" if not down else "right",
+                         va=va, rotation=rot, rotation_mode="anchor", linespacing=1.1, style=style)
                 else:
-                    text(f"lane:{ti}:{li}", "lane", x, base, tx.replace("|", "\n"), ha="center", va="bottom",
+                    text(f"lane:{ti}:{li}", "lane", x, base, tx.replace("|", "\n"), ha="center", va=va,
                          linespacing=1.1, style=style)
-            cy = base - (h - 0.03) / 2  # middle of this tier's text block
+            cy = base + (h - 0.03) / 2 if down else base - (h - 0.03) / 2  # middle of this tier's text block
         else:
-            bar_y = bottom - bar_gap
+            bar_y = y + bar_gap if down else bottom - bar_gap
             for gi, g in enumerate(t.get("groups", [])):
                 a_, b_ = int(g["first"]), int(g["last"])
                 if not (np.isfinite(xs[a_]) and np.isfinite(xs[b_])):
@@ -759,30 +895,39 @@ def render(fig, signal: np.ndarray, a: core.Analysis, s: dict, marker: Optional[
                 if t.get("bar", True):
                     hline(xa, xb, bar_y, bar_lw)
                 gx = (xa + xb) / 2
+                ty = bar_y + bar_gap * 0.6 if down else bar_y - bar_gap * (0.8 if rot else 0.6)
                 if rot:
-                    text(f"group:{ti}:{gi}", "group", gx, bar_y - bar_gap * 0.8, str(g["text"]).replace("|", "\n"),
-                         ha="left", va="bottom", rotation=rot, rotation_mode="anchor", linespacing=1.1, style=style)
+                    text(f"group:{ti}:{gi}", "group", gx, ty, str(g["text"]).replace("|", "\n"),
+                         ha="left" if not down else "right", va=va, rotation=rot, rotation_mode="anchor",
+                         linespacing=1.1, style=style)
                 else:
-                    text(f"group:{ti}:{gi}", "group", gx, bar_y - bar_gap * 0.6, str(g["text"]).replace("|", "\n"),
-                         ha="center", va="bottom", linespacing=1.1, style=style)
-            cy = bar_y - bar_gap * 0.6 - max(h - 2 * bar_gap - 0.02, fonts["group"] / 72.0) / 2
+                    text(f"group:{ti}:{gi}", "group", gx, ty, str(g["text"]).replace("|", "\n"),
+                         ha="center", va=va, linespacing=1.1, style=style)
+            half = max(h - 2 * bar_gap - 0.02, fonts["group"] / 72.0) / 2
+            cy = bar_y + bar_gap * 0.6 + half if down else bar_y - bar_gap * 0.6 - half
         if t.get("condition"):
             side_text(f"cond:{ti}", "cond", t.get("cond_side", "left"), cy, str(t["condition"]).replace("|", "\n"),
                       linespacing=1.1)
-        y = bottom
 
     # ---- panels and number rows
     src = signal
     ref_all = src[:, x0px:x1px]
-    y = 0.04 + header_h
+    y = 0.04
     prev = None
     prev_p = None
     for kind, it in seq:
+        if kind == "tier":
+            y += step(prev, kind)
+            draw_tier(it, y)
+            y += tier_h[it]
+            prev = kind
+            continue
         if kind == "num":
             ni, n = it
-            y += 0.02 if prev == "panel" else 0.0
+            y += step(prev, kind)
             cy = y + num_h / 2
             idx = n.get("idx", ni)  # index in the settings' number rows
+            layout["nums"].append({"idx": idx, "y0": y, "y1": y + num_h})
             text(f"numlabel:{idx}", "number", label_x, cy, n["label"], ha="right", va="center")
             for li, (x, t) in enumerate(zip(xs, n["texts"])):
                 if np.isfinite(x):
@@ -791,10 +936,11 @@ def render(fig, signal: np.ndarray, a: core.Analysis, s: dict, marker: Optional[
             prev = kind
             continue
         p, ri, y0, y1 = it
-        y += panel_gap(prev_p, p) if prev == "panel" else 0.02 if prev == "num" else 0.0
+        y += panel_gap(prev_p, p) if prev == "panel" else step(prev, kind)
         prev_p = p
         h = panel_h(it)
         foreign = bool(p.get("doc"))
+        col = None  # the panel in its own colours (colour picture)
         sx0 = left - strip_gap - strip_w
         if ri == MISSING:  # its image is not open: a grey placeholder keeps the place
             ax = fig.add_axes([left / total_w, (total_h - y - h) / total_h, panel_w / total_w, h / total_h])
@@ -813,27 +959,45 @@ def render(fig, signal: np.ndarray, a: core.Analysis, s: dict, marker: Optional[
             span = None
             if p.get("gel"):
                 sa_ = src_d["analysis"]
-                gc = (src_d.get("figure") or {}).get("gel_crop") or default_gel_crop(sa_, src_d["signal"].shape)
+                gc = (src_d.get("figure") or {}).get("gel_box") or default_gel_crop(sa_, src_d["signal"].shape)
                 span = (float(gc[0]), float(gc[2]))
-            crop, fa, fb, _ = foreign_shifted(src_d["signal"], src_d["analysis"], y0, y1, centres, x0px, x1px, span)
+            crop, fa, fb, _ = foreign_shifted(src_d["signal"], src_d["analysis"], y0, y1, centres, x0px, x1px, span,
+                                              pairs_of(p["doc"]))
             ok = np.isfinite(crop)
-            ref = crop[ok] if ok.any() else np.zeros(1)
-            if not p.get("auto_range", True):
-                ref = src_d["signal"]
-            disp = _stretch(np.where(ok, crop, np.median(ref)), s["lo_pct"], s["hi_pct"],
-                            float(p.get("gamma", s["gamma"])), ref)
+            if brightness_of(s, p["doc"]) == "raw":
+                disp = _raw(np.where(ok, crop, 0.0), src_d["signal"])
+            else:
+                ref = crop[ok] if ok.any() else np.zeros(1)
+                if not p.get("auto_range", True):
+                    ref = src_d["signal"]
+                disp = _stretch(np.where(ok, crop, np.median(ref)), s["lo_pct"], s["hi_pct"],
+                                float(p.get("gamma", s["gamma"])), ref)
             disp[~ok] = 0.0  # 빈 칸: white
+            srgb = src_d.get("rgb")
+            if srgb is not None:  # colour picture: each channel moved the same way, 빈 칸 white
+                ch = [foreign_shifted(srgb[..., c], src_d["analysis"], y0, y1, centres, x0px, x1px, span,
+                                      pairs_of(p["doc"]))[0] for c in range(3)]
+                col = np.clip(np.nan_to_num(np.stack(ch, axis=-1) / 255.0, nan=1.0), 0, 1)
         else:
             crop = src[y0:y1, x0px:x1px]
-            disp = _stretch(crop, s["lo_pct"], s["hi_pct"], s["gamma"], None if s.get("per_panel", True) else ref_all)
+            if rgb is not None and rgb.shape[:2] == src.shape[:2]:
+                col = rgb[y0:y1, x0px:x1px] / 255.0
+            if brightness_of(s) == "raw":
+                disp = _raw(crop, src)
+            else:
+                disp = _stretch(crop, s["lo_pct"], s["hi_pct"], s["gamma"], None if s.get("per_panel", True) else ref_all)
         px0, pw_ = left, panel_w
         if foreign:  # the frame spans the other blot's lanes only (first to last lane)
             c0 = int(max(0, min(fa - x0px, x1px - x0px - 1)))
             c1 = int(max(c0 + 1, min(fb - x0px, x1px - x0px)))
             disp = disp[:, c0:c1]
+            col = col[:, c0:c1] if col is not None else None
             px0, pw_ = left + c0 * scale, max((c1 - c0) * scale, 0.01)
         ax = fig.add_axes([px0 / total_w, (total_h - y - h) / total_h, pw_ / total_w, h / total_h])
-        ax.imshow(1.0 - disp, cmap="gray", vmin=0, vmax=1, aspect="auto", interpolation="antialiased")
+        if col is not None:
+            ax.imshow(col, aspect="auto", interpolation="antialiased")
+        else:
+            ax.imshow(1.0 - disp, cmap="gray", vmin=0, vmax=1, aspect="auto", interpolation="antialiased")
         _frame(ax, s["frame_lw"])
         if multi and s.get("show_src", True):  # source tag under the protein name (출처 표시)
             tag = sources[p["doc"]]["tag"] if foreign else sources.get("__own__", {}).get("tag", "")
