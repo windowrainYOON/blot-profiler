@@ -8,6 +8,7 @@ import os
 import uuid
 import re
 import sys
+import time
 import traceback
 from typing import Dict, List, Optional, Tuple
 
@@ -24,6 +25,7 @@ from matplotlib.figure import Figure  # noqa: E402
 from . import core  # noqa: E402
 from . import figure  # noqa: E402
 from . import project as projfile  # noqa: E402
+from . import recovery  # noqa: E402
 from . import lanes  # noqa: E402
 from . import graph, prefs  # noqa: E402
 from .ui import controls, glass, theme  # noqa: E402
@@ -2600,6 +2602,13 @@ class MainWindow(QtWidgets.QMainWindow):
         self._pooled = []
         self.project_path: Optional[str] = None  # where the project was last saved/opened
         self._saved_fp: Optional[str] = None  # state at that moment (unsaved-change mark)
+        # 1.6.2: record of unsaved work for recovery after an unexpected quit (recovery.py)
+        self._rec = recovery.Recorder()
+        self._rec_last_fp: Optional[str] = None
+        self._rec_changes = 0  # changes seen since the last save
+        self._saved_at: Optional[float] = None
+        self._recovered = False
+        self._asked_where = False  # the save-location sheet was shown for this work
 
         self.view = BlotView()
         self.coach = CoachCard(self.view)
@@ -2681,6 +2690,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.region_btn.clicked.connect(self.edit_regions)
         head.addWidget(self.region_btn)
         cl.addLayout(head)
+        self.recover_banner = recovery.Banner(self._save_recovered)
+        cl.addWidget(self.recover_banner)
         cl.addWidget(self.view, 1)
         st = QtWidgets.QHBoxLayout()
         self.key_hint = QtWidgets.QLabel()
@@ -2745,7 +2756,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.refresh_doc_tabs()
         self._title_timer = QtCore.QTimer(self)
         self._title_timer.setInterval(1500)
-        self._title_timer.timeout.connect(self.update_title)
+        self._title_timer.timeout.connect(self._tick)
         self._title_timer.start()
 
     def _canvas_message(self, msg: str):
@@ -2790,7 +2801,11 @@ class MainWindow(QtWidgets.QMainWindow):
         self.step_list.currentRowChanged.connect(lambda r: self.set_step(self.STEP_ORDER[r]) if 0 <= r < len(self.STEP_ORDER) else None)
         lay.addWidget(self.step_list)
         lay.addStretch(1)  # 정량·그래프 and Figure open from the menus next to 파일 (mockup 1.0.1)
-        lay.addWidget(controls.hint(_t("저장·불러오기는 모두 위쪽 메뉴 막대의 파일 메뉴에 있습니다.")))
+        self.files_hint = controls.hint(_t("저장·불러오기는 모두 위쪽 메뉴 막대의 파일 메뉴에 있습니다."))
+        lay.addWidget(self.files_hint)
+        self.save_box = recovery.SaveBox()  # 1.6.2: save state and the last record, once an image is open
+        self.save_box.hide()
+        lay.addWidget(self.save_box)
         return side
 
     def selected_docs(self) -> List[int]:
@@ -5674,6 +5689,8 @@ class MainWindow(QtWidgets.QMainWindow):
         blots = [p for p in paths if p not in markers and not projfile.is_project_file(p)]
         for p in blots:
             self.load_image(p, marker_candidates=markers)
+        if blots:
+            self.ask_save_location()
         if markers and not blots:
             if self.doc.raw is None:
                 for p in markers:  # no blot open: treat it as an image after all
@@ -7300,14 +7317,52 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def mark_saved(self):
         self._saved_fp = self._fingerprint()
-        self.update_title()
+        self._saved_at = time.time() if self.project_path else None
+        self._recovered = False
+        self.recover_banner.hide()
+        self._tick()
 
     def is_dirty(self) -> bool:
         if not self.loaded_docs():
             return False
         return self._fingerprint() != self._saved_fp
 
-    def update_title(self):
+    def _tick(self):
+        """Every 1.5 s: title mark, the sidebar save box and the recovery record (1.6.2)."""
+        loaded = bool(self.loaded_docs())
+        fp = self._fingerprint() if loaded else None
+        dirty = loaded and fp != self._saved_fp
+        if not dirty:
+            if self._rec.exists:
+                self._rec.drop()
+            self._rec_changes = 0
+            self._rec_last_fp = fp
+        elif fp != self._rec_last_fp:
+            self._rec_changes += 1
+            self._rec_last_fp = fp
+            self._record()
+        self.update_title(dirty)
+        self.save_box.setVisible(loaded)
+        self.files_hint.setVisible(not loaded)
+        if loaded:
+            self.save_box.set_state(self.project_path, dirty, self._rec_changes, self._saved_at,
+                                    self._rec.recorded_at, self._recovered)
+        if not dirty and self.recover_banner.isVisible():
+            self.recover_banner.hide()
+
+    def _record(self):
+        """Write the recovery record; never lets a failure reach the user."""
+        try:
+            pp = self.project_path or os.path.join(recovery.folder(), "unsaved" + projfile.PROJECT_EXT)
+            embed = bool(self.project_path) and pp.lower().endswith(projfile.PROJECT_EXT)
+            arc = projfile.archive_names(self._project_files()) if embed else {}
+            meta = {"project_path": self.project_path, "saved_at": self._saved_at, "changes": self._rec_changes,
+                    "images": [d.name for d in self.loaded_docs()], "version": __version__}
+            self._rec.write(self.project_dict(project_path=pp, arc=arc), meta)
+        except Exception:
+            traceback.print_exc()
+
+    def update_title(self, dirty: Optional[bool] = None):
         if self.project_path:
             name = os.path.basename(self.project_path)
         elif self.doc.raw is not None:
@@ -7315,7 +7370,8 @@ class MainWindow(QtWidgets.QMainWindow):
         else:
             self.setWindowTitle("Blot Profiler")
             return
-        dirty = self._saved_fp is None or self.is_dirty()
+        if dirty is None:
+            dirty = self._saved_fp is None or self.is_dirty()
         self.setWindowTitle(_t("{0}Blot Profiler – {1}{2}").format('● ' if dirty else '', name, _t(" (저장 안 됨)") if dirty else ''))
 
     def maybe_save(self) -> bool:
@@ -7334,6 +7390,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def closeEvent(self, e):
         if getattr(self, "_restarting", False) or self.maybe_save():
+            self._rec.close()  # closed normally: the record is not needed any more
             e.accept()
         else:
             e.ignore()
@@ -7353,6 +7410,9 @@ class MainWindow(QtWidgets.QMainWindow):
                 return False
             if not os.path.splitext(p)[1]:
                 p += ".json" if flt.startswith("JSON") else projfile.PROJECT_EXT
+        return self._save_to(p)
+
+    def _save_to(self, p: str) -> bool:
         embed = p.lower().endswith(projfile.PROJECT_EXT)
         if embed:
             files = self._project_files()
@@ -7436,7 +7496,7 @@ class MainWindow(QtWidgets.QMainWindow):
         box.exec()
         return box.clickedButton() is not add
 
-    def load_project(self, p=None, ask_save: bool = True, append: bool = False):
+    def load_project(self, p=None, ask_save: bool = True, append: bool = False, preread=None):
         """Open project ``p``; with ``append`` its images are added to the ones already open
         (image references I1, I2 … in its formulas and big groups are renumbered)."""
         if ask_save and not append and not self.maybe_save():
@@ -7445,7 +7505,7 @@ class MainWindow(QtWidgets.QMainWindow):
             self.open_project_dialog()
             return
         try:
-            d, embedded = projfile.read(p)
+            d, embedded = preread or projfile.read(p)
             if d.get("app") == self.ROI_APP:  # a band ROI file, not a project
                 self.load_roi(p)
                 return
@@ -7871,10 +7931,97 @@ class MainWindow(QtWidgets.QMainWindow):
         self.ref_name, self.ctrl_name, self._ref_default = None, None, True
         self.quants, self.quant_id = [], None
         self.project_path = None
+        self._asked_where = False
         self.refresh_doc_tabs()
         self.switch_doc(0)
         self.mark_saved()
         self.statusBar().showMessage(_t("새 프로젝트"))
+
+    # ---------------------------------------------------------------- 1.6.2 save location · recovery
+    def ask_save_location(self):
+        """Right after opening images into work that has no project file yet: where to save it."""
+        if self.project_path or self._asked_where or not self.loaded_docs():
+            return
+        self._asked_where = True
+        first = self.loaded_docs()[0].image_path or ""
+        name = os.path.splitext(os.path.basename(first))[0] or _t("새 프로젝트")
+        where = os.path.dirname(os.path.abspath(first)) if first else os.path.expanduser("~")
+        dlg = recovery.AskWhereDialog(self, name, where)
+        while dlg.exec() == QtWidgets.QDialog.Accepted:
+            p = dlg.path()
+            if os.path.exists(p):
+                r = QtWidgets.QMessageBox.question(
+                    self, _t("프로젝트 저장 위치"), _t("'{0}' 파일이 이미 있습니다. 바꿀까요?").format(os.path.basename(p)))
+                if r != QtWidgets.QMessageBox.Yes:
+                    continue
+            if self._save_to(p):
+                return
+
+    def offer_recovery(self) -> List["MainWindow"]:
+        """At launch: work left by an unexpected quit. Returns the extra windows it opened."""
+        left = recovery.left_records()
+        if not left:
+            return []
+        dlg = recovery.RecoverDialog(self, left)
+        dlg.exec()
+        chosen = dlg.selected() if dlg.result() == QtWidgets.QDialog.Accepted else []
+        extra = []
+        if dlg.choice == "recover":
+            for i, r in enumerate(chosen):
+                if i == 0 and not self.loaded_docs():
+                    win = self
+                else:  # each piece of work keeps its own window
+                    win = MainWindow()
+                    win.resize(self.size())
+                    win.show()
+                    extra.append(win)
+                win.restore_record(r)
+        elif dlg.choice == "discard":
+            for r in chosen:
+                r.remove()
+        for r in left:
+            if not (dlg.choice in ("recover", "discard") and r in chosen):
+                r.release()  # kept for the next launch
+        return extra
+
+    def restore_record(self, r: "recovery.Left") -> bool:
+        try:
+            data = r.read()
+        except Exception as e:
+            QtWidgets.QMessageBox.critical(self, _t("복구 실패"), str(e))
+            r.release()
+            return False
+        pp = r.meta.get("project_path")
+        embedded = None
+        if pp and os.path.isfile(pp):
+            try:
+                _, embedded = projfile.read(pp)  # images kept inside the project file
+            except Exception:
+                traceback.print_exc()
+        else:
+            pp = None
+        self.load_project(pp or os.path.join(recovery.folder(), _t("복구한 작업") + projfile.PROJECT_EXT),
+                          ask_save=False, preread=(data, embedded))
+        if not self.loaded_docs():
+            r.release()
+            return False
+        self.project_path = pp
+        self._saved_at = r.meta.get("saved_at") if pp else None
+        self._saved_fp = None  # unsaved until the user saves
+        self._asked_where = True
+        self._recovered = True
+        self._rec_changes = int(r.meta.get("changes") or 0)
+        r.remove()  # this window records it from now on
+        self._rec_last_fp = self._fingerprint()
+        self._record()
+        self._tick()
+        self.recover_banner.show_for(r.meta.get("recorded_at"))
+        self.statusBar().showMessage(_t("기록에서 작업을 되살렸습니다. 저장해야 프로젝트 파일에 반영됩니다."))
+        return True
+
+    def _save_recovered(self):
+        if self.save_project():
+            self.recover_banner.hide()
 
     def open_any(self):
         """열기…: images and projects (several at once)."""
@@ -8011,6 +8158,7 @@ class App(QtWidgets.QApplication):
         theme.apply(self)  # Apple HIG design system (desktop profile), see ui/theme.py
         self.window: Optional[MainWindow] = None
         self.pending: List[str] = []
+        self.extra_windows: List["MainWindow"] = []
 
     def event(self, e):
         if e.type() == QtCore.QEvent.FileOpen:
@@ -8052,6 +8200,8 @@ def main(argv=None):
     w = MainWindow()
     app.window = w
     w.show()
+    app.aboutToQuit.connect(lambda: [x._rec.close() for x in [w] + app.extra_windows])
+    app.extra_windows = w.offer_recovery()  # 1.6.2: work left by an unexpected quit
     for p in app.pending:
         w.open_path(p)
     args = [a for a in argv[1:] if not a.startswith("-psn")]
