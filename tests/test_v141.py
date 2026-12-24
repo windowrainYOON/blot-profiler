@@ -62,7 +62,7 @@ def test_each_region_is_its_own_image(tmp_path):
     assert len({ed.doc_id(d) for d in docs}) == len(docs)  # one file, four ids
     box = _boxes(ed)
     assert set(box) == {"I1", "I2", "I3", "I4"}
-    assert box["I4"].isChecked() and not box["I4"].isEnabled()  # the figure's own image
+    assert box["I4"].isChecked() and box["I4"].isEnabled()  # the figure's own image (can be unticked too)
     # tick I1, I2, I3 one after the other: each joins, none of the others changes
     for n, key in enumerate(("I1", "I2", "I3"), 1):
         _boxes(ed)[key].click()
@@ -230,7 +230,8 @@ def _named(w):
 
 
 def _checked(ed):
-    return {k for k, b in _boxes(ed).items() if b.isChecked() and b.isEnabled()}
+    own = ed.sources().get("__own__", {}).get("tag")  # the figure's own image is not counted
+    return {k for k, b in _boxes(ed).items() if b.isChecked() and b.isEnabled() and k != own}
 
 
 def _key_of(w, d):

@@ -1587,6 +1587,11 @@ class FigureEditor(QtWidgets.QWidget):
         t_.setEnabled(False)
         for key, text in self.ADD_ROWS:
             self.add_menu.addAction(text, lambda key=key: self.add_from_list(key))
+            if key == "lanes":  # shown only while the lane names are out of the figure
+                self.add_lanes_back = self.add_menu.addAction(_t("레인 이름 층 (뺀 것 다시 넣기)"),
+                                                              lambda: self.add_from_list("lanes_back"))
+        self.add_menu.aboutToShow.connect(lambda: self.add_lanes_back.setVisible(
+            any(t.get("auto") and t.get("off") for t in self.s.get("tiers", []))))
         self.add_btn.clicked.connect(lambda: self.add_menu.exec(
             self.add_btn.mapToGlobal(QtCore.QPoint(self.add_btn.width() - self.add_menu.sizeHint().width(), self.add_btn.height() + 2))))
         self.obj_title = QtWidgets.QLabel(_t("그림 안의 것"))
@@ -2105,7 +2110,7 @@ class FigureEditor(QtWidgets.QWidget):
         by_row = {p["row"]: p for p in s.get("panels", [])}
         items = self.preview.stack_items() if self.preview.layout_ else []
         if not items:  # nothing drawn yet: the tiers in their order
-            items = [{"kind": "tier", "id": ti} for ti in range(len(s.get("tiers", [])))]
+            items = [{"kind": "tier", "id": ti} for ti, t in enumerate(s.get("tiers", [])) if not t.get("off")]
         for it in items:
             kind, ident = it["kind"], it["id"]
             if kind == "tier":
@@ -2190,8 +2195,6 @@ class FigureEditor(QtWidgets.QWidget):
         kind = sel.get("kind")
         if kind == "blot":
             return _t("블롯 설정은 뺄 수 없어요")
-        if kind == "panel" and sel["row"] == figure.GEL_ROW:
-            return _t("기준 이미지의 블롯은 뺄 수 없어요")
         return ""
 
     def remove_object(self, sel):
@@ -2200,17 +2203,13 @@ class FigureEditor(QtWidgets.QWidget):
         if self._cannot_remove(sel):
             return
         if kind == "tier":
-            t = s["tiers"][sel["ti"]]
-            if t.get("auto"):  # the lane names: emptied, so the tier is not drawn
-                for lane in s["lanes"]:
-                    lane["text"] = ""
-                self.preview.select(None)
-                self.load_from_settings()
-            else:
-                self.delete_tier_at(sel["ti"])
+            self.delete_tier_at(sel["ti"])
             return
         if kind == "panel":
             row = sel["row"]
+            if row == figure.GEL_ROW:  # the base image's whole blot
+                self.toggle_own(False)
+                return
             if row.startswith(figure.GEL_ROW + ":"):  # another image's whole blot: that image leaves the figure
                 d = next((x for x in self.main.docs if self.doc_id(x) == row.split(":", 1)[1]), None)
                 if d is not None:
@@ -2315,17 +2314,19 @@ class FigureEditor(QtWidgets.QWidget):
             did = self.doc_id(d)
             panels = [p for p in self.s["panels"] if not p.get("doc")] if own else self._foreign(did)
             ready = own or bool(self.fig_analysis(d).bands)  # an image without bands stays listed, greyed out
-            on = own or (ready and bool(panels))
+            # the base image (기준) can be unticked too; it still places the lanes
+            on = (not self.s.get("own_off")) if own else (ready and bool(panels))
             row = QtWidgets.QWidget()
             hl = QtWidgets.QHBoxLayout(row)
             hl.setContentsMargins(6, 2, 6, 0)
             cb = ElideCheckBox(f"{m.doc_key(k)} · {d.name}")
             cb.setChecked(on)
-            cb.setEnabled(not own and ready)
+            cb.setEnabled(ready)
             hl.addWidget(cb, 1)
             if own:
-                note = _t("기준")
+                note = _t("기준") if on else _t("레인 기준")
                 color = None
+                cb.setToolTip(_t("{0}\n그림을 연 이미지입니다. 체크를 풀면 블롯은 빠지고, 레인 위치와 레인 이름은 계속 이 이미지를 따릅니다").format(d.name))
             elif not ready:
                 note, color = _t("밴드 없음"), None
                 cb.setToolTip(_t("{0}\n이 이미지에서 밴드를 먼저 찾으면 그림에 넣을 수 있습니다").format(d.name))
@@ -2340,7 +2341,9 @@ class FigureEditor(QtWidgets.QWidget):
                 theme.hint(nl)
             hl.addWidget(nl)
             self.blot_lay.addWidget(row)
-            if not own and ready:
+            if own:
+                cb.toggled.connect(self.toggle_own)
+            elif ready:
                 cb.toggled.connect(lambda c, d=d: self.toggle_image(d, c))
             if not on:
                 continue
@@ -2420,6 +2423,13 @@ class FigureEditor(QtWidgets.QWidget):
             self.s["panels"] = [p for p in self.s["panels"] if p.get("doc") != did]
         self.load_from_settings()
 
+    def toggle_own(self, on):
+        """the base image's blot in or out of the figure (its protein choices are kept)."""
+        self.s["own_off"] = not on
+        self.preview.select(None)
+        self.on_object_selected(None)
+        QtCore.QTimer.singleShot(0, self.load_from_settings)
+
     def toggle_protein(self, d, name, on):
         if d is self.doc:
             for p in self.s["panels"]:
@@ -2484,16 +2494,25 @@ class FigureEditor(QtWidgets.QWidget):
             n = len(s["lanes"])
             self.make_group(ti, list(range(min(2, n))))
             self.status(_t("레인 이름을 마우스로 긁어 고른 뒤 우클릭 › ‘그룹 막대로 묶기’ 로도 만들 수 있습니다"))
+        elif what == "lanes_back":
+            for ti, t in enumerate(s["tiers"]):
+                if t.get("auto") and t.get("off"):
+                    t.pop("off")
+                    self.load_from_settings()
+                    self.preview.select({"kind": "tier", "ti": ti})
+                    self.on_object_selected({"kind": "tier", "ti": ti})
+                    break
         elif what == "gtier":
             self.add_empty_group_tier()
         elif what == "cond":
-            if not s["tiers"]:
+            if not any(not t.get("off") for t in s["tiers"]):
                 self.add_tier_at(0)
-            t = s["tiers"][0]
+            ci = next(i for i, t in enumerate(s["tiers"]) if not t.get("off"))
+            t = s["tiers"][ci]
             if not (t.get("condition") or "").strip():
                 t["condition"] = "Condition"
             self.load_from_settings()
-            self.select_from_key("cond:0")
+            self.select_from_key(f"cond:{ci}")
             self.preview.start_edit()
         elif what == "kda":
             self.right.setCurrentIndex(1)
@@ -3276,8 +3295,12 @@ class FigureEditor(QtWidgets.QWidget):
         tiers = list(self.s["tiers"])
         if not (0 <= ti < len(tiers)):
             return
-        if tiers[ti].get("auto"):
-            self.status(_t("레인 이름 층은 지울 수 없습니다. 칸을 비우면 그림에서 사라집니다"))
+        if tiers[ti].get("auto"):  # the lane names leave the figure (kept in the main window; [+] puts them back)
+            tiers[ti]["off"] = True
+            self.preview.select(None)
+            self.on_object_selected(None)
+            self.load_from_settings()
+            self.status(_t("레인 이름 층을 그림에서 뺐습니다. 다시 넣으려면 [+] › 레인 이름 층"))
             return
         del tiers[ti]
         self._set_tiers(tiers)
@@ -3380,8 +3403,7 @@ class FigureEditor(QtWidgets.QWidget):
             a = menu.addAction(_t("한 층 아래로"), lambda: self.move_tier_to(ti, ti + 1))
             a.setEnabled(ti + 1 < len(self.s["tiers"]))
             menu.addAction(_t("층 복제"), lambda: self.duplicate_tier(ti))
-            a = menu.addAction(_t("층 삭제"), lambda: self.delete_tier_at(ti))
-            a.setEnabled(not tier.get("auto"))
+            menu.addAction(_t("그림에서 빼기") if tier.get("auto") else _t("층 삭제"), lambda: self.delete_tier_at(ti))
         elif kind in ("text", "texts"):
             keys = self.sel_keys(sel)
             info = self._text_info(keys[0]) or {"text": keys[0]}
@@ -3524,7 +3546,7 @@ class FigureEditor(QtWidgets.QWidget):
             self._p_check(f, _t("막대 표시"), t.get("bar", True), lambda on: t.__setitem__("bar", on))
         hb = QtWidgets.QHBoxLayout()
         for label, fn, ok in ((_t("복제"), lambda: self.duplicate_tier(ti), True),
-                              (_t("삭제"), lambda: self.delete_tier_at(ti), not t.get("auto"))):
+                              (_t("그림에서 빼기") if t.get("auto") else _t("삭제"), lambda: self.delete_tier_at(ti), True)):
             b = QtWidgets.QPushButton(label)
             b.setEnabled(ok)
             b.clicked.connect(fn)
@@ -4466,6 +4488,7 @@ class FigureEditor(QtWidgets.QWidget):
             layout = figure.render(self.fig, self._display_source(), self.fig_analysis(), self.s, self.doc.marker,
                                    self.resolve_numbers(), sources=src, rgb=self.doc.rgb)
             self._report_missing(src)
+            self._set_empty(not layout.get("panels"))
             self.preview.set_layout(layout)
             self.refresh_objects()  # 그림 안의 것 follows the figure's order (1.4.9)
             buf = io.BytesIO()
@@ -4516,10 +4539,50 @@ class FigureEditor(QtWidgets.QWidget):
     def eventFilter(self, obj, e):
         if e.type() == QtCore.QEvent.Resize and obj is self.preview_area.viewport():
             QtCore.QTimer.singleShot(0, self._show_preview)
+            if getattr(self, "empty_note", None) is not None:
+                self.empty_note.setGeometry(self.preview_area.viewport().geometry())
         return super().eventFilter(obj, e)
+
+    def is_empty(self) -> bool:
+        """every blot is unticked in 그림에 넣을 블롯 (nothing to draw or export)."""
+        return bool(getattr(self, "_empty", False))
+
+    def _set_empty(self, empty: bool):
+        """Over the preview: a note that no blot is in the figure; Figure image export is off."""
+        self._empty = empty
+        if empty and getattr(self, "empty_note", None) is None:
+            w = QtWidgets.QWidget(self.preview_area)
+            w.setObjectName("figEmptyNote")
+            w.setAttribute(Qt.WA_StyledBackground, True)
+            w.setStyleSheet("QWidget#figEmptyNote { background: palette(window); }")
+            lay = QtWidgets.QVBoxLayout(w)
+            lay.addStretch(2)
+            icon = QtWidgets.QLabel("▭")
+            icon.setStyleSheet("font-size: 40px; color: #aeaeb2;")
+            head = QtWidgets.QLabel(_t("그림에 넣은 블롯이 없어요"))
+            head.setStyleSheet("font-size: 17px; font-weight: 700;")
+            body = QtWidgets.QLabel(_t("왼쪽 ‘그림에 넣을 블롯’에서 블롯을 체크하면 다시 나타납니다.\n"
+                                       "레인 이름·그룹 층·글자 설정은 그대로 남아 있어요."))
+            theme.hint(body)
+            for x in (icon, head, body):
+                x.setAlignment(Qt.AlignCenter)
+                lay.addWidget(x)
+            lay.addStretch(3)
+            self.empty_note = w
+        note = getattr(self, "empty_note", None)
+        if note is not None:
+            note.setGeometry(self.preview_area.viewport().geometry())
+            note.setVisible(empty)
+            if empty:
+                note.raise_()
+        if getattr(self, "image_menu", None) is not None:
+            self.image_menu.setEnabled(not empty)
 
     def export(self, fmt: Optional[str] = None):
         if not self.ready():
+            return
+        if self.is_empty():
+            self.status(_t("그림에 넣은 블롯이 없어요. 왼쪽에서 블롯을 체크하세요"))
             return
         m = self.main
         fmt = fmt or m.prefs['export'].get('image_format', 'png')
@@ -4602,6 +4665,7 @@ class FigureWindow(QtWidgets.QMainWindow):
         b.setPopupMode(QtWidgets.QToolButton.InstantPopup)
         m = QtWidgets.QMenu(b)
         im = m.addMenu(_t("Figure 이미지"))
+        editor.image_menu = im  # off while no blot is in the figure
         for ext, name in (("png", "PNG"), ("tif", "TIFF"), ("pdf", "PDF"), ("svg", "SVG")):
             im.addAction(f"{name}…", lambda ext=ext: editor.export(fmt=ext))
         m.addAction(_t("Figure에 쓰인 데이터 (CSV)…"), main.export_figure_numbers)

@@ -1223,4 +1223,11 @@ EN = {
     "아래 여백": "Bottom margin",
     "오른쪽 여백": "Right margin",
     "위 여백": "Top margin",
+    "레인 기준": "Lane reference",
+    "{0}\n그림을 연 이미지입니다. 체크를 풀면 블롯은 빠지고, 레인 위치와 레인 이름은 계속 이 이미지를 따릅니다": "{0}\nThe image this figure was opened from. Untick it to leave its blot out; lane positions and lane names still follow it",
+    "레인 이름 층을 그림에서 뺐습니다. 다시 넣으려면 [+] › 레인 이름 층": "Lane names taken out of the figure. To put them back: [+] › Lane names",
+    "레인 이름 층 (뺀 것 다시 넣기)": "Lane names (put back)",
+    "그림에 넣은 블롯이 없어요": "No blots in the figure",
+    "왼쪽 ‘그림에 넣을 블롯’에서 블롯을 체크하면 다시 나타납니다.\n레인 이름·그룹 층·글자 설정은 그대로 남아 있어요.": "Tick a blot under ‘Blots in the figure’ on the left to bring it back.\nLane names, group tiers and text settings are kept.",
+    "그림에 넣은 블롯이 없어요. 왼쪽에서 블롯을 체크하세요": "No blots in the figure. Tick a blot on the left",
 }
