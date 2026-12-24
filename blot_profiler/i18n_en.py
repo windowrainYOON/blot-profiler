@@ -925,7 +925,6 @@ EN = {
     "순서대로": "In order",
     "레인 이름 줄 · 그룹 막대 · 조건 글자 · kDa 눈금은 기준 이미지 것을 씁니다.\n기준을 바꾸려면 메인 창에서 그 이미지를 고른 뒤 Figure를 여세요.": "The lane name row · group bars · condition text · kDa ticks come from the reference image.\nTo change the reference, pick that image in the main window and open the Figure.",
     "기준 이미지": "Reference image",
-    "출처 표시 (I1, I2…)": "Show source (I1, I2…)",
     "이미지 사이 간격": "Gap between images",
     "{0}  ·  {1}": "{0}  ·  {1}",
     "출처 이미지": "Source image",
@@ -1002,6 +1001,7 @@ EN = {
     '그룹 층 {0}': 'Group tier {0}',
     '블롯 (Full)': 'Blot (Full)',
     '블롯 설정 · {0}': 'Blot settings · {0}',
+    '블롯 설정': 'Blot settings',
     '막대 {0}': '{0} bars',
     '⋮⋮ 정량 숫자 · {0}': '⋮⋮ Numbers · {0}',
     # 1.5.0 lanes from another blot

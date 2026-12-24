@@ -144,7 +144,7 @@ def test_windows_and_canvas_tools(tmp_path):
     ed.render()
     lay = ed.preview.layout_
     assert any(p_.get("doc") == ed.doc_id(other) for p_ in lay["panels"])
-    assert any(k_.startswith("src:") for k_ in (t["key"] for t in lay["texts"]))  # source tags I1 / I2
+    assert not any(k_.startswith("src:") for k_ in (t["key"] for t in lay["texts"]))  # 1.6.3: no source tags (I1 / I2)
     fp = next(p_ for p_ in ed.s["panels"] if p_.get("doc"))
     ed.preview.select({"kind": "panel", "row": fp["row"]})
     assert ed.props_layout.count() > 2  # the other image's panel cards

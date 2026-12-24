@@ -62,7 +62,6 @@ FIGURE_DEFAULTS = {
     "strip_dy": 0,  # vertical offset of the marker crop (marker pixels), if the marker photo is shifted
     "image_gap_pt": 6.0,  # extra space where the next panel comes from another image (multi-blot)
     "lane_match": "name",  # multi-blot: other images' lanes by lane name ("name") or position ("order")
-    "show_src": True,  # multi-blot: small grey source tag (I1, I2 …) under each protein name
     "layout": "rows",  # "rows": one crop per protein (western) · "full": the whole gel as one panel (DNA gel)
     "gel_box": None,  # [x0, y0, x1, y1] of the full-gel panel (None = the whole selected blot region)
     "gel_label": "",  # text left of the full-gel panel
@@ -637,7 +636,7 @@ def render(fig, signal: np.ndarray, a: core.Analysis, s: dict, marker: Optional[
     every text with its key and bounding box, for interactive editing.
 
     ``sources`` are the other open images for panels taken from them (multi-blot figure);
-    ``preview`` adds their grey source tags (I1, I2 …), which are never exported.
+    no source tag (I1, I2 …) is drawn for them (1.6.3).
     ``rgb`` (and ``sources[..]["rgb"]``): a colour picture is shown in its own colours (uint8 RGB).
     """
     from matplotlib.backends.backend_agg import FigureCanvasAgg
@@ -669,8 +668,6 @@ def render(fig, signal: np.ndarray, a: core.Analysis, s: dict, marker: Optional[
 
     def fsize(key, cat):
         o = ov.get(key, {})
-        if cat == "src":  # the source tag: a little smaller than the protein name
-            return float(o.get("size") or 0.7 * fonts.get("protein", s["font_size"]))
         return float(o.get("size") or fonts.get(cat, s["font_size"]))
 
     def marker_of(p):
@@ -756,7 +753,6 @@ def render(fig, signal: np.ndarray, a: core.Analysis, s: dict, marker: Optional[
     total_w = left + panel_w + kda_r + right_w + 0.08
     gap = float(s["panel_gap_in"])
 
-    multi = bool(sources) and any(p.get("doc") for p, *_ in panels)
     image_gap = float(s.get("image_gap_pt", 6.0)) / 72.0
     MISSING_H = 0.22
 
@@ -999,11 +995,6 @@ def render(fig, signal: np.ndarray, a: core.Analysis, s: dict, marker: Optional[
         else:
             ax.imshow(1.0 - disp, cmap="gray", vmin=0, vmax=1, aspect="auto", interpolation="antialiased")
         _frame(ax, s["frame_lw"])
-        if multi and s.get("show_src", True):  # source tag under the protein name (출처 표시)
-            tag = sources[p["doc"]]["tag"] if foreign else sources.get("__own__", {}).get("tag", "")
-            if tag:
-                side_text(f"src:{p['row']}", "src", prot_side, y + h / 2 + fsize(f"protein:{p['row']}", "protein") / 72.0 * 0.95,
-                          tag, color="#8e8e93")
         st = strip_of(p)
         if st is not None:  # each image's own marker strip, right-aligned next to its blot
             m_, fs = st
