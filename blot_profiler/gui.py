@@ -2294,7 +2294,8 @@ class SettingsDialog(QtWidgets.QDialog):
 
 
 class CoachCard(QtWidgets.QFrame):
-    """검출 탭 안내 (mockup board 4): ① 레인 선 ② 단백질 행 ③ 밴드 찾기, a slim strip under the blot
+    """검출 탭 안내 (mockup board 4): ① 단백질 행 ② 레인 선 ③ 밴드 찾기 (1.6.2: the order of the tools,
+    left to right), a slim strip under the blot
     until the boxes are found. Nothing is drawn or found automatically before that."""
 
     def __init__(self, parent):
@@ -2306,8 +2307,8 @@ class CoachCard(QtWidgets.QFrame):
         lay.setContentsMargins(12, 8, 12, 8)
         lay.setSpacing(14)
         self.rows = []
-        for n, title, desc in ((1, _t("레인 선"), _t("위→아래로 긋기")),
-                               (2, _t("단백질 행"), _t("왼→오른쪽으로 긋기")),
+        for n, title, desc in ((1, _t("단백질 행"), _t("왼→오른쪽으로 긋기")),
+                               (2, _t("레인 선"), _t("위→아래로 긋기")),
                                (3, _t("밴드 찾기"), _t("오른쪽 버튼"))):
             hb = QtWidgets.QHBoxLayout()
             hb.setSpacing(8)
@@ -2324,7 +2325,7 @@ class CoachCard(QtWidgets.QFrame):
         self.hide()
 
     def set_state(self, n_lanes: int, n_rows: int):
-        done = [n_lanes > 0, n_rows > 0, False]
+        done = [n_rows > 0, n_lanes > 0, False]
         cur = done.index(False)
         for i, (num, txt) in enumerate(self.rows):
             on = i == cur
@@ -2332,7 +2333,7 @@ class CoachCard(QtWidgets.QFrame):
                               ("background: #0a66d6; color: white;" if on else
                                "background: #34c759; color: white;" if done[i] else "background: rgba(0,0,0,0.08); color: #6e6e73;"))
             title, desc = txt.property("base")
-            cnt = _t(" · {0}개").format(n_lanes) if i == 0 else _t(" · {0}개").format(n_rows) if i == 1 else ""
+            cnt = _t(" · {0}개").format(n_rows) if i == 0 else _t(" · {0}개").format(n_lanes) if i == 1 else ""
             txt.setText(f"<b>{title}</b>{cnt}<br><span style='color:#6e6e73'>{desc}</span>")
         self._place()
 
@@ -2650,7 +2651,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.canvas_note = QtWidgets.QLabel()
         theme.hint(self.canvas_note)
         head.addWidget(self.canvas_note)
-        self.tool_seg = controls.Segmented([("select", _t("선택")), ("lane", _t("레인 선")), ("protein", _t("단백질 선"))])  # 마커 영역: step 1 (1.5.2)
+        # 1.6.2: used left to right: protein lines, lane lines, then select (마커 영역: its own step, 1.5.2)
+        self.tool_seg = controls.Segmented([("protein", _t("단백질 선")), ("lane", _t("레인 선")), ("select", _t("선택"))])
         self.tool_seg.changed.connect(self.set_tool)
         head.addWidget(self.tool_seg)
         from .ui.hig_widgets import IconButton  # noqa: PLC0415
@@ -2709,7 +2711,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.view.toolHint.connect(lambda m: self.statusBar().showMessage(m))
         self.zoom_chip = controls.ZoomChip(self.view, lambda: self.view.zoom(0.8), lambda: self.view.zoom(1.25), self.view.fit)
         self.view.zoomChanged.connect(self.zoom_chip.set_zoom)
-        self.set_step(0)
+        self.set_step(self.STEP_DETECT)  # 1.6.2: 검출 is the first step in the sidebar
         self._build_menu()
         self.statusBar().messageChanged.connect(self._canvas_message)
         self.statusBar().hide()
@@ -2765,7 +2767,7 @@ class MainWindow(QtWidgets.QMainWindow):
         lay.addWidget(self.img_list)
         lay.addWidget(controls.section(_t("단계")))
         self.step_list = controls.SideList()
-        self.step_list.currentRowChanged.connect(self.set_step)
+        self.step_list.currentRowChanged.connect(lambda r: self.set_step(self.STEP_ORDER[r]) if 0 <= r < len(self.STEP_ORDER) else None)
         lay.addWidget(self.step_list)
         lay.addStretch(1)  # 정량·그래프 and Figure open from the menus next to 파일 (mockup 1.0.1)
         lay.addWidget(controls.hint(_t("저장·불러오기는 모두 위쪽 메뉴 막대의 파일 메뉴에 있습니다.")))
@@ -2890,15 +2892,16 @@ class MainWindow(QtWidgets.QMainWindow):
         self.switch_doc(self.cur)
         self.statusBar().showMessage(_t("이미지 {0}개를 닫았습니다").format(len(ks)))
 
-    STEP_MARKER, STEP_DETECT, STEP_LANES = 0, 1, 2  # 1.5.2: 마커 정의 is the first step
+    STEP_MARKER, STEP_DETECT, STEP_LANES = 0, 1, 2  # inspector pages (1.5.2)
+    STEP_ORDER = (STEP_DETECT, STEP_LANES, STEP_MARKER)  # 1.6.2: sidebar rows 1 검출 · 2 레인 / 단백질 · 3 마커 정의
 
     def refresh_steps(self):
         a = self.analysis
         note = self.marker_status(self.doc)[0] if self.docs and self.doc.raw is not None else ""
-        rows = [(_t("1  마커 정의"), note),
-                (_t("2  검출"), _t("레인 {0} · 줄 {1}").format(a.n_lanes, len(a.rows)) if a.bands else ""),
-                (_t("3  레인 / 단백질"), "")]
-        self.step_list.set_rows(rows, self.step)
+        rows = [(_t("1  검출"), _t("레인 {0} · 줄 {1}").format(a.n_lanes, len(a.rows)) if a.bands else ""),
+                (_t("2  레인 / 단백질"), ""),
+                (_t("3  마커 정의"), note)]
+        self.step_list.set_rows(rows, self.STEP_ORDER.index(self.step))
 
     def set_step(self, i: int):
         if i < 0:
@@ -2915,9 +2918,12 @@ class MainWindow(QtWidgets.QMainWindow):
             self.view.set_tool("marker")
             self.refresh_marker_view()
             self.statusBar().showMessage(_t("마커 정의: 마커 위를 끌어 마커 영역을 정하고, 영역 안을 클릭해 밴드 위치를 넣으세요"))
+        elif i == self.STEP_DETECT and getattr(self, "step_prev", None) != self.STEP_DETECT:
+            self.pick_next_tool()
         elif self.view.tool not in ("select",) and (i == self.STEP_LANES or self.view.tool == "marker"):
             self.tool_seg.set_value("select")
             self.set_tool("select")
+        self.step_prev = i
         if i != self.STEP_MARKER and self.view.marker_in_blot:
             self.view.rebuild_lines()
         self.refresh_steps()
@@ -2926,6 +2932,22 @@ class MainWindow(QtWidgets.QMainWindow):
         self.update_key_hint()
         if hasattr(self, "coach"):
             self.update_coach()
+
+    def find_bands_clicked(self):
+        """밴드 찾기; once boxes are found the last tool, 선택, is turned on (1.6.2)."""
+        self.detect(use_lines=True)
+        if self.analysis.bands and self.step == self.STEP_DETECT and self.view.tool != "select":
+            self.tool_seg.set_value("select")
+            self.set_tool("select")
+
+    def pick_next_tool(self):
+        """1.6.2: the tools are used left to right; turn on the first one not done yet:
+        no protein line → 단백질 선, no lane line → 레인 선, otherwise 선택. Nothing is locked."""
+        a = self.analysis
+        tool = "protein" if not a.protein_lines and not a.bands else \
+            "lane" if not a.lane_lines and not a.bands else "select"
+        self.tool_seg.set_value(tool)
+        self.set_tool(tool)
 
     def set_tool(self, tool: str):
         self.view.set_tool(tool)
@@ -2992,11 +3014,11 @@ class MainWindow(QtWidgets.QMainWindow):
         lay.addWidget(g)
 
         g, f = controls.card()
-        self.lines_title = QtWidgets.QLabel(_t("레인 선 {0}개 · 단백질 선 {1}개").format(0, 0))
+        self.lines_title = QtWidgets.QLabel(_t("단백질 선 {0}개 · 레인 선 {1}개").format(0, 0))
         self.lines_title.setStyleSheet("font-weight: 600;")
         f.addRow(self.lines_title)
         b2 = controls.prominent(QtWidgets.QPushButton(_t("밴드 찾기")))
-        b2.clicked.connect(lambda: self.detect(use_lines=True))
+        b2.clicked.connect(self.find_bands_clicked)
         b2.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Fixed)
         self.find_btn = b2
         f.addRow(b2)
@@ -3129,7 +3151,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def refresh_lines_card(self):
         a = self.analysis
-        self.lines_title.setText(_t("레인 선 {0}개 · 단백질 선 {1}개").format(len(a.lane_lines), len(a.protein_lines)))
+        self.lines_title.setText(_t("단백질 선 {0}개 · 레인 선 {1}개").format(len(a.protein_lines), len(a.lane_lines)))
         ok = bool(a.lane_lines) and bool(a.protein_lines)
         self.find_btn.setEnabled(ok)
         self.find_btn.setText(_t("밴드 찾기 (레인 {0} × 행 {1})").format(len(a.lane_lines), len(a.protein_lines)) if ok else _t("밴드 찾기"))
@@ -4081,6 +4103,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.fill_ladders()
         self.refresh_marker_card()
         self.img_info.setText(_t("{0} × {1} · 측정은 원본(raw) 값").format(d.raw.shape[1], d.raw.shape[0]) if d.raw is not None else "")
+        if getattr(self, "step", None) == self.STEP_DETECT:
+            self.pick_next_tool()  # 1.6.2
 
     def new_doc(self) -> ImageDoc:
         """Reuse the current tab if it is empty, otherwise add a new one."""
@@ -5934,7 +5958,7 @@ class MainWindow(QtWidgets.QMainWindow):
         # 1.2: no lanes, protein rows or boxes until the user draws the lines (mockup board 4)
         self.view.rebuild_lines()
         self.refresh_lines_card()
-        self.statusBar().showMessage(_t("레인 선 도구로 레인을 위→아래로, 단백질 선 도구로 밴드 줄을 왼→오른쪽으로 그은 뒤 '밴드 찾기'를 누르세요"))
+        self.statusBar().showMessage(_t("단백질 선 도구로 밴드 줄을 왼→오른쪽으로, 레인 선 도구로 레인을 위→아래로 그은 뒤 '밴드 찾기'를 누르세요"))
         if ask_marker and self.ask_marker.isChecked():  # 1.3: whatever kind of image it is
             self.ask_marker_for(d, marker_candidates)
 
@@ -7956,7 +7980,7 @@ class MainWindow(QtWidgets.QMainWindow):
 FORMULA_HINT = _t("'수식 추가…'에서 단백질·밴드를 목록에서 고르고 + − × ÷ ( ) 로 잇습니다. 예: pErk / Erk · Kras_DOX / Kras_DMSO")
 MULTI_FORMULA_HINT = _t("'수식 추가…'에서 이미지별 단백질·밴드·큰 그룹을 목록에서 고릅니다. 예: I2.Kras / I1.Kras")
 
-HELP_TEXT = _t("Blot Profiler 1.0 사용 순서\n\n메인 창: 왼쪽 사이드바(이미지 · 단계 · 결과 창) | 가운데 이미지 | 오른쪽 속성창.\n\n1. 검출: 이미지를 열면(파일 › 열기 또는 끌어다 놓기) 레인과 박스를 자동으로 찾습니다.\n   · 위쪽 도구: 선택 / 레인 선 / 단백질 선 / 마커 영역\n   · 레인 선(파랑): 빈 곳 클릭 = 새 선, 선 더블클릭 = 점 추가, 점 끌기 = 휘기, ⌫ = 지우기, 우클릭 = 메뉴\n   · 단백질 선(빨간 점선): 가로로 끌어 추가, 양끝 네모로 기울이기, 오른쪽 카드에서 어느 단백질인지 고름\n   · '밴드 찾기': 그린 선을 기준으로 박스를 다시 찾습니다(빨간 선 위에서만 찾기 가능)\n   · 마커: 마커 영역을 끌어 정하고 영역 안을 클릭해 밴드 위치를 넣은 뒤, 첫 마커 크기 하나만 넣으면\n     나머지는 래더 순서로 채워집니다(칩을 눌러 고침).\n\n2. 레인 / 단백질: 레인 이름과 역할(시료/마커/제외), 단백질 이름과 역할(Control/Target).\n   '＋ 새 단백질'로 박스 하나를 그리고 'ROI 박스 채우기'로 모든 레인에 같은 크기로 채웁니다.\n   박스: 클릭·드래그 선택, 끌어서 이동, 더블클릭 크기 수정, ⌫ 삭제, 우클릭 그룹·측정 묶음·병합.\n\n정량·그래프 창: 밴드 값 / 정량 / 여러 이미지. 이미지를 체크해 함께 그리고, Control 짝짓기(레인 또는\n측정 묶음 세트), Control 단백질, 1.0 기준을 고릅니다. '＋ 수식 추가'로 사이드바에서 수식을 만듭니다.\n그래프는 PRISM 스타일이고 오른쪽 편집기에서 모양·시리즈·축·글꼴·범례를 바꿉니다.\n\nFigure 창: 레인별 자르기 / Full blot, 왼쪽 추가 도구, 오른쪽 속성, 더블클릭으로 편집.\n\n[ 축소   ] 확대   Space + 드래그: 화면 이동.  저장은 모두 파일 메뉴(내보내기… ⌘E, 설정… ⌘,).\n정량값(Net) = 박스 안 원본(raw) 픽셀 intensity 합 − 배경.\n")
+HELP_TEXT = _t("Blot Profiler 1.0 사용 순서\n\n메인 창: 왼쪽 사이드바(이미지 · 단계 · 결과 창) | 가운데 이미지 | 오른쪽 속성창.\n\n1. 검출: 이미지를 열면(파일 › 열기 또는 끌어다 놓기) 레인과 박스를 자동으로 찾습니다.\n   · 위쪽 도구(왼쪽부터 차례로): 단백질 선 / 레인 선 / 선택\n   · 레인 선(파랑): 빈 곳 클릭 = 새 선, 선 더블클릭 = 점 추가, 점 끌기 = 휘기, ⌫ = 지우기, 우클릭 = 메뉴\n   · 단백질 선(빨간 점선): 가로로 끌어 추가, 양끝 네모로 기울이기, 오른쪽 카드에서 어느 단백질인지 고름\n   · '밴드 찾기': 그린 선을 기준으로 박스를 다시 찾습니다(빨간 선 위에서만 찾기 가능)\n   · 마커: 마커 영역을 끌어 정하고 영역 안을 클릭해 밴드 위치를 넣은 뒤, 첫 마커 크기 하나만 넣으면\n     나머지는 래더 순서로 채워집니다(칩을 눌러 고침).\n\n2. 레인 / 단백질: 레인 이름과 역할(시료/마커/제외), 단백질 이름과 역할(Control/Target).\n   '＋ 새 단백질'로 박스 하나를 그리고 'ROI 박스 채우기'로 모든 레인에 같은 크기로 채웁니다.\n   박스: 클릭·드래그 선택, 끌어서 이동, 더블클릭 크기 수정, ⌫ 삭제, 우클릭 그룹·측정 묶음·병합.\n\n정량·그래프 창: 밴드 값 / 정량 / 여러 이미지. 이미지를 체크해 함께 그리고, Control 짝짓기(레인 또는\n측정 묶음 세트), Control 단백질, 1.0 기준을 고릅니다. '＋ 수식 추가'로 사이드바에서 수식을 만듭니다.\n그래프는 PRISM 스타일이고 오른쪽 편집기에서 모양·시리즈·축·글꼴·범례를 바꿉니다.\n\nFigure 창: 레인별 자르기 / Full blot, 왼쪽 추가 도구, 오른쪽 속성, 더블클릭으로 편집.\n\n[ 축소   ] 확대   Space + 드래그: 화면 이동.  저장은 모두 파일 메뉴(내보내기… ⌘E, 설정… ⌘,).\n정량값(Net) = 박스 안 원본(raw) 픽셀 intensity 합 − 배경.\n")
 
 
 class App(QtWidgets.QApplication):
