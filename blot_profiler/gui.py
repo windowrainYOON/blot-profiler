@@ -8,6 +8,7 @@ import os
 import uuid
 import re
 import sys
+import time
 import traceback
 from typing import Dict, List, Optional, Tuple
 
@@ -24,6 +25,7 @@ from matplotlib.figure import Figure  # noqa: E402
 from . import core  # noqa: E402
 from . import figure  # noqa: E402
 from . import project as projfile  # noqa: E402
+from . import recovery  # noqa: E402
 from . import lanes  # noqa: E402
 from . import graph, prefs  # noqa: E402
 from .ui import controls, glass, theme  # noqa: E402
@@ -79,6 +81,13 @@ def to_qimage(img: np.ndarray, lo: float, hi: float, invert: bool = False) -> Qt
     h, w = a.shape
     q = QtGui.QImage(a.data, w, h, w, QtGui.QImage.Format_Grayscale8)
     return q.copy()
+
+
+def rgb_qimage(rgb: np.ndarray) -> QtGui.QImage:
+    """A colour picture (uint8 RGB) as it is in the file."""
+    a = np.ascontiguousarray(rgb, dtype=np.uint8)
+    h, w = a.shape[:2]
+    return QtGui.QImage(a.data, w, h, 3 * w, QtGui.QImage.Format_RGB888).copy()
 
 
 # --------------------------------------------------------------------------
@@ -1637,8 +1646,9 @@ class MarkerStepDialog(QtWidgets.QDialog):
         f.setBold(True)
         title.setFont(f)
         lay.addWidget(title)
-        steps = QtWidgets.QLabel(_t("한 장에 블롯이 여러 개 있으면 영역마다 따로 열립니다. 아무 영역도 안 그리면 지금처럼 이미지 전체를 씁니다. 빈 곳 끌기: 새 영역 · 안쪽 끌기: 옮기기 · 모서리: 크기 · Delete: 지우기"))
+        steps = QtWidgets.QLabel(_t("한 장에 블롯이 여러 개 있으면 영역마다 따로 열립니다. 아무 영역도 안 그리면 지금처럼 이미지 전체를 씁니다. <b>블롯 그림이나 마커 그림, 어느 쪽에서 끌어도</b> 같은 영역이 양쪽에 생깁니다 (마커 그림에서는 막 가장자리가 보여 고르기 쉽습니다). 빈 곳 끌기: 새 영역 · 안쪽 끌기: 옮기기 · 모서리: 크기 · Delete: 지우기"))
         steps.setWordWrap(True)
+        steps.setTextFormat(Qt.RichText)
         steps.setStyleSheet(f"color: {_tok('label-secondary')};")
         lay.addWidget(steps)
         # 1.5.6: turn the blot (and its marker) in quarter turns before drawing regions
@@ -1669,7 +1679,7 @@ class MarkerStepDialog(QtWidgets.QDialog):
         self.marker_thumb = RegionCanvas(_t("마커"), "#e65100", _t("마커 TIF를 여기로 끌어다 놓거나\n아래 '마커 이미지 추가하기'를 누르세요"))
         for lab in (self.blot_thumb, self.marker_thumb):
             lab.setMinimumSize(380, self.THUMB_H)
-            lab.changed.connect(self.refresh_regions)
+            lab.changed.connect(lambda lab=lab: self._sync_from(lab))
         for caption, lab in ((_t("블롯 · {0}").format(doc.name), self.blot_thumb), (_t("마커"), self.marker_thumb)):
             col = QtWidgets.QVBoxLayout()
             c = QtWidgets.QLabel(caption)
@@ -1740,16 +1750,35 @@ class MarkerStepDialog(QtWidgets.QDialog):
         self.refresh_regions()
         self.resize(1080, 760)
 
+    @staticmethod
+    def _scaled(src, dst, r) -> list:
+        """A region on canvas ``src`` → the same spot on canvas ``dst`` (pictures of different size)."""
+        sx = dst.img_size[0] / max(src.img_size[0], 1)
+        sy = dst.img_size[1] / max(src.img_size[1], 1)
+        return [r[0] * sx, r[1] * sy, r[2] * sx, r[3] * sy]
+
+    def _sync_from(self, src):
+        """1.6.2: with '같은 자리' on, a drag on the marker picture edits the blot regions too."""
+        b, m = self.blot_thumb, self.marker_thumb
+        if src is m and self.same_spot.isChecked() and m.pm is not None:
+            b.regions = [self._scaled(m, b, r) for r in m.regions]
+            b.sel = m.sel
+            b.update()
+        self.refresh_regions()
+
     def refresh_regions(self, *_):
         b, m = self.blot_thumb, self.marker_thumb
         same = self.same_spot.isChecked()
-        m.editable = not same and m.pm is not None
-        if same and m.pm is not None:
-            W, H = b.img_size
-            mw, mh = m.img_size
-            m.follow = [[r[0] * mw / W, r[1] * mh / H, r[2] * mw / W, r[3] * mh / H] for r in b.regions]
+        m.editable = m.pm is not None
+        m.follow = []
+        if same:
+            # the marker picture shows the blot regions themselves (editable, same names)
+            m.prefix = _t("블롯")
+            m.regions = [self._scaled(b, m, r) for r in b.regions] if m.pm is not None else []
+            if m.drag is None:
+                m.sel = b.sel if m.pm is not None else -1
         else:
-            m.follow = []
+            m.prefix = _t("마커")
         m.update()
         n = len(b.regions)
         self.region_info.setText(_t("블롯 영역 {0}개 → 이미지 {1}개로 엽니다").format(n, n) if n > 1 else
@@ -2287,7 +2316,8 @@ class SettingsDialog(QtWidgets.QDialog):
 
 
 class CoachCard(QtWidgets.QFrame):
-    """검출 탭 안내 (mockup board 4): ① 레인 선 ② 단백질 행 ③ 밴드 찾기, a slim strip under the blot
+    """검출 탭 안내 (mockup board 4): ① 단백질 행 ② 레인 선 ③ 밴드 찾기 (1.6.2: the order of the tools,
+    left to right), a slim strip under the blot
     until the boxes are found. Nothing is drawn or found automatically before that."""
 
     def __init__(self, parent):
@@ -2299,8 +2329,8 @@ class CoachCard(QtWidgets.QFrame):
         lay.setContentsMargins(12, 8, 12, 8)
         lay.setSpacing(14)
         self.rows = []
-        for n, title, desc in ((1, _t("레인 선"), _t("위→아래로 긋기")),
-                               (2, _t("단백질 행"), _t("왼→오른쪽으로 긋기")),
+        for n, title, desc in ((1, _t("단백질 행"), _t("왼→오른쪽으로 긋기")),
+                               (2, _t("레인 선"), _t("위→아래로 긋기")),
                                (3, _t("밴드 찾기"), _t("오른쪽 버튼"))):
             hb = QtWidgets.QHBoxLayout()
             hb.setSpacing(8)
@@ -2317,7 +2347,7 @@ class CoachCard(QtWidgets.QFrame):
         self.hide()
 
     def set_state(self, n_lanes: int, n_rows: int):
-        done = [n_lanes > 0, n_rows > 0, False]
+        done = [n_rows > 0, n_lanes > 0, False]
         cur = done.index(False)
         for i, (num, txt) in enumerate(self.rows):
             on = i == cur
@@ -2325,7 +2355,7 @@ class CoachCard(QtWidgets.QFrame):
                               ("background: #0a66d6; color: white;" if on else
                                "background: #34c759; color: white;" if done[i] else "background: rgba(0,0,0,0.08); color: #6e6e73;"))
             title, desc = txt.property("base")
-            cnt = _t(" · {0}개").format(n_lanes) if i == 0 else _t(" · {0}개").format(n_rows) if i == 1 else ""
+            cnt = _t(" · {0}개").format(n_rows) if i == 0 else _t(" · {0}개").format(n_lanes) if i == 1 else ""
             txt.setText(f"<b>{title}</b>{cnt}<br><span style='color:#6e6e73'>{desc}</span>")
         self._place()
 
@@ -2371,6 +2401,24 @@ class ImageDoc:
         self.raw_orig: Optional[np.ndarray] = None  # the file as loaded (before rotation/crop)
         self.marker_orig: Optional[np.ndarray] = None
         self.alias: str = ""  # 1.5.6: the user's own name for the image (sidebar 이름 바꾸기), saved with the project
+
+    _rgb_files: Dict[str, Optional[np.ndarray]] = {}  # path -> the file's colours (shared by its regions)
+
+    @property
+    def rgb(self) -> Optional[np.ndarray]:
+        """The picture in its own colours (uint8 RGB, same geometry as ``raw``) for display, or None
+        for a grey image. Bands are always measured on the brightness (``raw``)."""
+        if not self.image_path or self.raw is None:
+            return None
+        key = (self.image_path, json.dumps(self.transform or {}, sort_keys=True, default=str))
+        if getattr(self, "_rgb_key", None) != key:
+            if self.image_path not in ImageDoc._rgb_files:
+                ImageDoc._rgb_files[self.image_path] = core.load_rgb(self.image_path)
+            orig = ImageDoc._rgb_files[self.image_path]
+            out = core.apply_transform(orig, self.transform) if orig is not None else None
+            self._rgb = out if out is not None and out.shape[:2] == self.raw.shape else None
+            self._rgb_key = key
+        return self._rgb
 
     @property
     def name(self) -> str:
@@ -2554,6 +2602,13 @@ class MainWindow(QtWidgets.QMainWindow):
         self._pooled = []
         self.project_path: Optional[str] = None  # where the project was last saved/opened
         self._saved_fp: Optional[str] = None  # state at that moment (unsaved-change mark)
+        # 1.6.2: record of unsaved work for recovery after an unexpected quit (recovery.py)
+        self._rec = recovery.Recorder()
+        self._rec_last_fp: Optional[str] = None
+        self._rec_changes = 0  # changes seen since the last save
+        self._saved_at: Optional[float] = None
+        self._recovered = False
+        self._asked_where = False  # the save-location sheet was shown for this work
 
         self.view = BlotView()
         self.coach = CoachCard(self.view)
@@ -2625,7 +2680,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.canvas_note = QtWidgets.QLabel()
         theme.hint(self.canvas_note)
         head.addWidget(self.canvas_note)
-        self.tool_seg = controls.Segmented([("select", _t("선택")), ("lane", _t("레인 선")), ("protein", _t("단백질 선"))])  # 마커 영역: step 1 (1.5.2)
+        # 1.6.2: used left to right: protein lines, lane lines, then select (마커 영역: its own step, 1.5.2)
+        self.tool_seg = controls.Segmented([("protein", _t("단백질 선")), ("lane", _t("레인 선")), ("select", _t("선택"))])
         self.tool_seg.changed.connect(self.set_tool)
         head.addWidget(self.tool_seg)
         from .ui.hig_widgets import IconButton  # noqa: PLC0415
@@ -2634,6 +2690,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.region_btn.clicked.connect(self.edit_regions)
         head.addWidget(self.region_btn)
         cl.addLayout(head)
+        self.recover_banner = recovery.Banner(self._save_recovered)
+        cl.addWidget(self.recover_banner)
         cl.addWidget(self.view, 1)
         st = QtWidgets.QHBoxLayout()
         self.key_hint = QtWidgets.QLabel()
@@ -2684,7 +2742,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.view.toolHint.connect(lambda m: self.statusBar().showMessage(m))
         self.zoom_chip = controls.ZoomChip(self.view, lambda: self.view.zoom(0.8), lambda: self.view.zoom(1.25), self.view.fit)
         self.view.zoomChanged.connect(self.zoom_chip.set_zoom)
-        self.set_step(0)
+        self.set_step(self.STEP_DETECT)  # 1.6.2: 검출 is the first step in the sidebar
         self._build_menu()
         self.statusBar().messageChanged.connect(self._canvas_message)
         self.statusBar().hide()
@@ -2698,7 +2756,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.refresh_doc_tabs()
         self._title_timer = QtCore.QTimer(self)
         self._title_timer.setInterval(1500)
-        self._title_timer.timeout.connect(self.update_title)
+        self._title_timer.timeout.connect(self._tick)
         self._title_timer.start()
 
     def _canvas_message(self, msg: str):
@@ -2740,10 +2798,14 @@ class MainWindow(QtWidgets.QMainWindow):
         lay.addWidget(self.img_list)
         lay.addWidget(controls.section(_t("단계")))
         self.step_list = controls.SideList()
-        self.step_list.currentRowChanged.connect(self.set_step)
+        self.step_list.currentRowChanged.connect(lambda r: self.set_step(self.STEP_ORDER[r]) if 0 <= r < len(self.STEP_ORDER) else None)
         lay.addWidget(self.step_list)
         lay.addStretch(1)  # 정량·그래프 and Figure open from the menus next to 파일 (mockup 1.0.1)
-        lay.addWidget(controls.hint(_t("저장·불러오기는 모두 위쪽 메뉴 막대의 파일 메뉴에 있습니다.")))
+        self.files_hint = controls.hint(_t("저장·불러오기는 모두 위쪽 메뉴 막대의 파일 메뉴에 있습니다."))
+        lay.addWidget(self.files_hint)
+        self.save_box = recovery.SaveBox()  # 1.6.2: save state and the last record, once an image is open
+        self.save_box.hide()
+        lay.addWidget(self.save_box)
         return side
 
     def selected_docs(self) -> List[int]:
@@ -2865,15 +2927,16 @@ class MainWindow(QtWidgets.QMainWindow):
         self.switch_doc(self.cur)
         self.statusBar().showMessage(_t("이미지 {0}개를 닫았습니다").format(len(ks)))
 
-    STEP_MARKER, STEP_DETECT, STEP_LANES = 0, 1, 2  # 1.5.2: 마커 정의 is the first step
+    STEP_MARKER, STEP_DETECT, STEP_LANES = 0, 1, 2  # inspector pages (1.5.2)
+    STEP_ORDER = (STEP_DETECT, STEP_LANES, STEP_MARKER)  # 1.6.2: sidebar rows 1 검출 · 2 레인 / 단백질 · 3 마커 정의
 
     def refresh_steps(self):
         a = self.analysis
         note = self.marker_status(self.doc)[0] if self.docs and self.doc.raw is not None else ""
-        rows = [(_t("1  마커 정의"), note),
-                (_t("2  검출"), _t("레인 {0} · 줄 {1}").format(a.n_lanes, len(a.rows)) if a.bands else ""),
-                (_t("3  레인 / 단백질"), "")]
-        self.step_list.set_rows(rows, self.step)
+        rows = [(_t("1  검출"), _t("레인 {0} · 줄 {1}").format(a.n_lanes, len(a.rows)) if a.bands else ""),
+                (_t("2  레인 / 단백질"), ""),
+                (_t("3  마커 정의"), note)]
+        self.step_list.set_rows(rows, self.STEP_ORDER.index(self.step))
 
     def set_step(self, i: int):
         if i < 0:
@@ -2890,9 +2953,12 @@ class MainWindow(QtWidgets.QMainWindow):
             self.view.set_tool("marker")
             self.refresh_marker_view()
             self.statusBar().showMessage(_t("마커 정의: 마커 위를 끌어 마커 영역을 정하고, 영역 안을 클릭해 밴드 위치를 넣으세요"))
+        elif i == self.STEP_DETECT and getattr(self, "step_prev", None) != self.STEP_DETECT:
+            self.pick_next_tool()
         elif self.view.tool not in ("select",) and (i == self.STEP_LANES or self.view.tool == "marker"):
             self.tool_seg.set_value("select")
             self.set_tool("select")
+        self.step_prev = i
         if i != self.STEP_MARKER and self.view.marker_in_blot:
             self.view.rebuild_lines()
         self.refresh_steps()
@@ -2901,6 +2967,22 @@ class MainWindow(QtWidgets.QMainWindow):
         self.update_key_hint()
         if hasattr(self, "coach"):
             self.update_coach()
+
+    def find_bands_clicked(self):
+        """밴드 찾기; once boxes are found the last tool, 선택, is turned on (1.6.2)."""
+        self.detect(use_lines=True)
+        if self.analysis.bands and self.step == self.STEP_DETECT and self.view.tool != "select":
+            self.tool_seg.set_value("select")
+            self.set_tool("select")
+
+    def pick_next_tool(self):
+        """1.6.2: the tools are used left to right; turn on the first one not done yet:
+        no protein line → 단백질 선, no lane line → 레인 선, otherwise 선택. Nothing is locked."""
+        a = self.analysis
+        tool = "protein" if not a.protein_lines and not a.bands else \
+            "lane" if not a.lane_lines and not a.bands else "select"
+        self.tool_seg.set_value(tool)
+        self.set_tool(tool)
 
     def set_tool(self, tool: str):
         self.view.set_tool(tool)
@@ -2967,11 +3049,11 @@ class MainWindow(QtWidgets.QMainWindow):
         lay.addWidget(g)
 
         g, f = controls.card()
-        self.lines_title = QtWidgets.QLabel(_t("레인 선 {0}개 · 단백질 선 {1}개").format(0, 0))
+        self.lines_title = QtWidgets.QLabel(_t("단백질 선 {0}개 · 레인 선 {1}개").format(0, 0))
         self.lines_title.setStyleSheet("font-weight: 600;")
         f.addRow(self.lines_title)
         b2 = controls.prominent(QtWidgets.QPushButton(_t("밴드 찾기")))
-        b2.clicked.connect(lambda: self.detect(use_lines=True))
+        b2.clicked.connect(self.find_bands_clicked)
         b2.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Fixed)
         self.find_btn = b2
         f.addRow(b2)
@@ -3104,7 +3186,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def refresh_lines_card(self):
         a = self.analysis
-        self.lines_title.setText(_t("레인 선 {0}개 · 단백질 선 {1}개").format(len(a.lane_lines), len(a.protein_lines)))
+        self.lines_title.setText(_t("단백질 선 {0}개 · 레인 선 {1}개").format(len(a.protein_lines), len(a.lane_lines)))
         ok = bool(a.lane_lines) and bool(a.protein_lines)
         self.find_btn.setEnabled(ok)
         self.find_btn.setText(_t("밴드 찾기 (레인 {0} × 행 {1})").format(len(a.lane_lines), len(a.protein_lines)) if ok else _t("밴드 찾기"))
@@ -4056,6 +4138,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.fill_ladders()
         self.refresh_marker_card()
         self.img_info.setText(_t("{0} × {1} · 측정은 원본(raw) 값").format(d.raw.shape[1], d.raw.shape[0]) if d.raw is not None else "")
+        if getattr(self, "step", None) == self.STEP_DETECT:
+            self.pick_next_tool()  # 1.6.2
 
     def new_doc(self) -> ImageDoc:
         """Reuse the current tab if it is empty, otherwise add a new one."""
@@ -5114,6 +5198,24 @@ class MainWindow(QtWidgets.QMainWindow):
             q.update({k: fresh[k] for k in ("targets", "control", "ref")})
         return q
 
+    def quant_results(self, d: "ImageDoc") -> List[tuple]:
+        """[(quantification id, series name, values per result lane)] of image ``d`` for every
+        quantification of the 정량 list (what the Figure's number rows can show)."""
+        from . import quant as qm
+
+        if not d.measurements:
+            return []
+        self.active_quant()  # makes the list from the 1.5 choices when there is none yet
+        out = []
+        for q in self.quants:
+            try:
+                r = qm.compute(q, [d], self.basis_of, self.key_of_uid, self.loaded_docs())
+            except Exception:  # noqa: BLE001  (a half-typed formula must not break the Figure)
+                continue
+            for name, v in ((r["detail"].get(d.uid) or {}).get("rel") or {}).items():
+                out.append((q["id"], name, np.atleast_1d(np.asarray(v, float))))
+        return out
+
     def set_active_quant(self, q: dict):
         cur = next((x for x in self.quants if x["id"] == self.quant_id), None)
         if cur is not None:
@@ -5587,6 +5689,8 @@ class MainWindow(QtWidgets.QMainWindow):
         blots = [p for p in paths if p not in markers and not projfile.is_project_file(p)]
         for p in blots:
             self.load_image(p, marker_candidates=markers)
+        if blots:
+            self.ask_save_location()
         if markers and not blots:
             if self.doc.raw is None:
                 for p in markers:  # no blot open: treat it as an image after all
@@ -5891,7 +5995,7 @@ class MainWindow(QtWidgets.QMainWindow):
         # 1.2: no lanes, protein rows or boxes until the user draws the lines (mockup board 4)
         self.view.rebuild_lines()
         self.refresh_lines_card()
-        self.statusBar().showMessage(_t("레인 선 도구로 레인을 위→아래로, 단백질 선 도구로 밴드 줄을 왼→오른쪽으로 그은 뒤 '밴드 찾기'를 누르세요"))
+        self.statusBar().showMessage(_t("단백질 선 도구로 밴드 줄을 왼→오른쪽으로, 레인 선 도구로 레인을 위→아래로 그은 뒤 '밴드 찾기'를 누르세요"))
         if ask_marker and self.ask_marker.isChecked():  # 1.3: whatever kind of image it is
             self.ask_marker_for(d, marker_candidates)
 
@@ -5950,7 +6054,8 @@ class MainWindow(QtWidgets.QMainWindow):
         span = hi_p - lo_p
         lo = lo_p + span * self.contrast_lo.value() / 1000.0 * 0.9
         hi = lo_p + span * (0.1 + 0.9 * self.contrast_hi.value() / 1000.0)
-        self.view.set_image(to_qimage(img, lo, hi, invert=True), reset_zoom=reset_zoom)
+        rgb = None if self.show_corrected.isChecked() else self.doc.rgb
+        self.view.set_image(rgb_qimage(rgb) if rgb is not None else to_qimage(img, lo, hi, invert=True), reset_zoom=reset_zoom)
 
     def toggle_labels(self, on):
         self.view.show_labels = on
@@ -7212,14 +7317,52 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def mark_saved(self):
         self._saved_fp = self._fingerprint()
-        self.update_title()
+        self._saved_at = time.time() if self.project_path else None
+        self._recovered = False
+        self.recover_banner.hide()
+        self._tick()
 
     def is_dirty(self) -> bool:
         if not self.loaded_docs():
             return False
         return self._fingerprint() != self._saved_fp
 
-    def update_title(self):
+    def _tick(self):
+        """Every 1.5 s: title mark, the sidebar save box and the recovery record (1.6.2)."""
+        loaded = bool(self.loaded_docs())
+        fp = self._fingerprint() if loaded else None
+        dirty = loaded and fp != self._saved_fp
+        if not dirty:
+            if self._rec.exists:
+                self._rec.drop()
+            self._rec_changes = 0
+            self._rec_last_fp = fp
+        elif fp != self._rec_last_fp:
+            self._rec_changes += 1
+            self._rec_last_fp = fp
+            self._record()
+        self.update_title(dirty)
+        self.save_box.setVisible(loaded)
+        self.files_hint.setVisible(not loaded)
+        if loaded:
+            self.save_box.set_state(self.project_path, dirty, self._rec_changes, self._saved_at,
+                                    self._rec.recorded_at, self._recovered)
+        if not dirty and self.recover_banner.isVisible():
+            self.recover_banner.hide()
+
+    def _record(self):
+        """Write the recovery record; never lets a failure reach the user."""
+        try:
+            pp = self.project_path or os.path.join(recovery.folder(), "unsaved" + projfile.PROJECT_EXT)
+            embed = bool(self.project_path) and pp.lower().endswith(projfile.PROJECT_EXT)
+            arc = projfile.archive_names(self._project_files()) if embed else {}
+            meta = {"project_path": self.project_path, "saved_at": self._saved_at, "changes": self._rec_changes,
+                    "images": [d.name for d in self.loaded_docs()], "version": __version__}
+            self._rec.write(self.project_dict(project_path=pp, arc=arc), meta)
+        except Exception:
+            traceback.print_exc()
+
+    def update_title(self, dirty: Optional[bool] = None):
         if self.project_path:
             name = os.path.basename(self.project_path)
         elif self.doc.raw is not None:
@@ -7227,7 +7370,8 @@ class MainWindow(QtWidgets.QMainWindow):
         else:
             self.setWindowTitle("Blot Profiler")
             return
-        dirty = self._saved_fp is None or self.is_dirty()
+        if dirty is None:
+            dirty = self._saved_fp is None or self.is_dirty()
         self.setWindowTitle(_t("{0}Blot Profiler – {1}{2}").format('● ' if dirty else '', name, _t(" (저장 안 됨)") if dirty else ''))
 
     def maybe_save(self) -> bool:
@@ -7246,6 +7390,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def closeEvent(self, e):
         if getattr(self, "_restarting", False) or self.maybe_save():
+            self._rec.close()  # closed normally: the record is not needed any more
             e.accept()
         else:
             e.ignore()
@@ -7265,6 +7410,9 @@ class MainWindow(QtWidgets.QMainWindow):
                 return False
             if not os.path.splitext(p)[1]:
                 p += ".json" if flt.startswith("JSON") else projfile.PROJECT_EXT
+        return self._save_to(p)
+
+    def _save_to(self, p: str) -> bool:
         embed = p.lower().endswith(projfile.PROJECT_EXT)
         if embed:
             files = self._project_files()
@@ -7348,7 +7496,7 @@ class MainWindow(QtWidgets.QMainWindow):
         box.exec()
         return box.clickedButton() is not add
 
-    def load_project(self, p=None, ask_save: bool = True, append: bool = False):
+    def load_project(self, p=None, ask_save: bool = True, append: bool = False, preread=None):
         """Open project ``p``; with ``append`` its images are added to the ones already open
         (image references I1, I2 … in its formulas and big groups are renumbered)."""
         if ask_save and not append and not self.maybe_save():
@@ -7357,7 +7505,7 @@ class MainWindow(QtWidgets.QMainWindow):
             self.open_project_dialog()
             return
         try:
-            d, embedded = projfile.read(p)
+            d, embedded = preread or projfile.read(p)
             if d.get("app") == self.ROI_APP:  # a band ROI file, not a project
                 self.load_roi(p)
                 return
@@ -7783,10 +7931,97 @@ class MainWindow(QtWidgets.QMainWindow):
         self.ref_name, self.ctrl_name, self._ref_default = None, None, True
         self.quants, self.quant_id = [], None
         self.project_path = None
+        self._asked_where = False
         self.refresh_doc_tabs()
         self.switch_doc(0)
         self.mark_saved()
         self.statusBar().showMessage(_t("새 프로젝트"))
+
+    # ---------------------------------------------------------------- 1.6.2 save location · recovery
+    def ask_save_location(self):
+        """Right after opening images into work that has no project file yet: where to save it."""
+        if self.project_path or self._asked_where or not self.loaded_docs():
+            return
+        self._asked_where = True
+        first = self.loaded_docs()[0].image_path or ""
+        name = os.path.splitext(os.path.basename(first))[0] or _t("새 프로젝트")
+        where = os.path.dirname(os.path.abspath(first)) if first else os.path.expanduser("~")
+        dlg = recovery.AskWhereDialog(self, name, where)
+        while dlg.exec() == QtWidgets.QDialog.Accepted:
+            p = dlg.path()
+            if os.path.exists(p):
+                r = QtWidgets.QMessageBox.question(
+                    self, _t("프로젝트 저장 위치"), _t("'{0}' 파일이 이미 있습니다. 바꿀까요?").format(os.path.basename(p)))
+                if r != QtWidgets.QMessageBox.Yes:
+                    continue
+            if self._save_to(p):
+                return
+
+    def offer_recovery(self) -> List["MainWindow"]:
+        """At launch: work left by an unexpected quit. Returns the extra windows it opened."""
+        left = recovery.left_records()
+        if not left:
+            return []
+        dlg = recovery.RecoverDialog(self, left)
+        dlg.exec()
+        chosen = dlg.selected() if dlg.result() == QtWidgets.QDialog.Accepted else []
+        extra = []
+        if dlg.choice == "recover":
+            for i, r in enumerate(chosen):
+                if i == 0 and not self.loaded_docs():
+                    win = self
+                else:  # each piece of work keeps its own window
+                    win = MainWindow()
+                    win.resize(self.size())
+                    win.show()
+                    extra.append(win)
+                win.restore_record(r)
+        elif dlg.choice == "discard":
+            for r in chosen:
+                r.remove()
+        for r in left:
+            if not (dlg.choice in ("recover", "discard") and r in chosen):
+                r.release()  # kept for the next launch
+        return extra
+
+    def restore_record(self, r: "recovery.Left") -> bool:
+        try:
+            data = r.read()
+        except Exception as e:
+            QtWidgets.QMessageBox.critical(self, _t("복구 실패"), str(e))
+            r.release()
+            return False
+        pp = r.meta.get("project_path")
+        embedded = None
+        if pp and os.path.isfile(pp):
+            try:
+                _, embedded = projfile.read(pp)  # images kept inside the project file
+            except Exception:
+                traceback.print_exc()
+        else:
+            pp = None
+        self.load_project(pp or os.path.join(recovery.folder(), _t("복구한 작업") + projfile.PROJECT_EXT),
+                          ask_save=False, preread=(data, embedded))
+        if not self.loaded_docs():
+            r.release()
+            return False
+        self.project_path = pp
+        self._saved_at = r.meta.get("saved_at") if pp else None
+        self._saved_fp = None  # unsaved until the user saves
+        self._asked_where = True
+        self._recovered = True
+        self._rec_changes = int(r.meta.get("changes") or 0)
+        r.remove()  # this window records it from now on
+        self._rec_last_fp = self._fingerprint()
+        self._record()
+        self._tick()
+        self.recover_banner.show_for(r.meta.get("recorded_at"))
+        self.statusBar().showMessage(_t("기록에서 작업을 되살렸습니다. 저장해야 프로젝트 파일에 반영됩니다."))
+        return True
+
+    def _save_recovered(self):
+        if self.save_project():
+            self.recover_banner.hide()
 
     def open_any(self):
         """열기…: images and projects (several at once)."""
@@ -7821,9 +8056,11 @@ class MainWindow(QtWidgets.QMainWindow):
             self.replot()
         else:
             self.replot_multi()
-        fig.tight_layout()
+        manual = bool(self.graph_opts.get("margins")) and canvas is self.plot  # 그래프 영역 set by hand: keep it
+        if not manual:
+            fig.tight_layout()
         try:
-            self.save_figure_file(fig, p, int(dpi or self.prefs["figure"].get("export_dpi", 600)))
+            self.save_figure_file(fig, p, int(dpi or self.prefs["figure"].get("export_dpi", 600)), tight=not manual)
         finally:
             fig.set_size_inches(*old)
             canvas.canvas.draw_idle()
@@ -7910,7 +8147,7 @@ class MainWindow(QtWidgets.QMainWindow):
 FORMULA_HINT = _t("'수식 추가…'에서 단백질·밴드를 목록에서 고르고 + − × ÷ ( ) 로 잇습니다. 예: pErk / Erk · Kras_DOX / Kras_DMSO")
 MULTI_FORMULA_HINT = _t("'수식 추가…'에서 이미지별 단백질·밴드·큰 그룹을 목록에서 고릅니다. 예: I2.Kras / I1.Kras")
 
-HELP_TEXT = _t("Blot Profiler 1.0 사용 순서\n\n메인 창: 왼쪽 사이드바(이미지 · 단계 · 결과 창) | 가운데 이미지 | 오른쪽 속성창.\n\n1. 검출: 이미지를 열면(파일 › 열기 또는 끌어다 놓기) 레인과 박스를 자동으로 찾습니다.\n   · 위쪽 도구: 선택 / 레인 선 / 단백질 선 / 마커 영역\n   · 레인 선(파랑): 빈 곳 클릭 = 새 선, 선 더블클릭 = 점 추가, 점 끌기 = 휘기, ⌫ = 지우기, 우클릭 = 메뉴\n   · 단백질 선(빨간 점선): 가로로 끌어 추가, 양끝 네모로 기울이기, 오른쪽 카드에서 어느 단백질인지 고름\n   · '밴드 찾기': 그린 선을 기준으로 박스를 다시 찾습니다(빨간 선 위에서만 찾기 가능)\n   · 마커: 마커 영역을 끌어 정하고 영역 안을 클릭해 밴드 위치를 넣은 뒤, 첫 마커 크기 하나만 넣으면\n     나머지는 래더 순서로 채워집니다(칩을 눌러 고침).\n\n2. 레인 / 단백질: 레인 이름과 역할(시료/마커/제외), 단백질 이름과 역할(Control/Target).\n   '＋ 새 단백질'로 박스 하나를 그리고 'ROI 박스 채우기'로 모든 레인에 같은 크기로 채웁니다.\n   박스: 클릭·드래그 선택, 끌어서 이동, 더블클릭 크기 수정, ⌫ 삭제, 우클릭 그룹·측정 묶음·병합.\n\n정량·그래프 창: 밴드 값 / 정량 / 여러 이미지. 이미지를 체크해 함께 그리고, Control 짝짓기(레인 또는\n측정 묶음 세트), Control 단백질, 1.0 기준을 고릅니다. '＋ 수식 추가'로 사이드바에서 수식을 만듭니다.\n그래프는 PRISM 스타일이고 오른쪽 편집기에서 모양·시리즈·축·글꼴·범례를 바꿉니다.\n\nFigure 창: 레인별 자르기 / Full blot, 왼쪽 추가 도구, 오른쪽 속성, 더블클릭으로 편집.\n\n[ 축소   ] 확대   Space + 드래그: 화면 이동.  저장은 모두 파일 메뉴(내보내기… ⌘E, 설정… ⌘,).\n정량값(Net) = 박스 안 원본(raw) 픽셀 intensity 합 − 배경.\n")
+HELP_TEXT = _t("Blot Profiler 1.0 사용 순서\n\n메인 창: 왼쪽 사이드바(이미지 · 단계 · 결과 창) | 가운데 이미지 | 오른쪽 속성창.\n\n1. 검출: 이미지를 열면(파일 › 열기 또는 끌어다 놓기) 레인과 박스를 자동으로 찾습니다.\n   · 위쪽 도구(왼쪽부터 차례로): 단백질 선 / 레인 선 / 선택\n   · 레인 선(파랑): 빈 곳 클릭 = 새 선, 선 더블클릭 = 점 추가, 점 끌기 = 휘기, ⌫ = 지우기, 우클릭 = 메뉴\n   · 단백질 선(빨간 점선): 가로로 끌어 추가, 양끝 네모로 기울이기, 오른쪽 카드에서 어느 단백질인지 고름\n   · '밴드 찾기': 그린 선을 기준으로 박스를 다시 찾습니다(빨간 선 위에서만 찾기 가능)\n   · 마커: 마커 영역을 끌어 정하고 영역 안을 클릭해 밴드 위치를 넣은 뒤, 첫 마커 크기 하나만 넣으면\n     나머지는 래더 순서로 채워집니다(칩을 눌러 고침).\n\n2. 레인 / 단백질: 레인 이름과 역할(시료/마커/제외), 단백질 이름과 역할(Control/Target).\n   '＋ 새 단백질'로 박스 하나를 그리고 'ROI 박스 채우기'로 모든 레인에 같은 크기로 채웁니다.\n   박스: 클릭·드래그 선택, 끌어서 이동, 더블클릭 크기 수정, ⌫ 삭제, 우클릭 그룹·측정 묶음·병합.\n\n정량·그래프 창: 밴드 값 / 정량 / 여러 이미지. 이미지를 체크해 함께 그리고, Control 짝짓기(레인 또는\n측정 묶음 세트), Control 단백질, 1.0 기준을 고릅니다. '＋ 수식 추가'로 사이드바에서 수식을 만듭니다.\n그래프는 PRISM 스타일이고 오른쪽 편집기에서 모양·시리즈·축·글꼴·범례를 바꿉니다.\n\nFigure 창: 레인별 자르기 / Full blot, 왼쪽 추가 도구, 오른쪽 속성, 더블클릭으로 편집.\n\n[ 축소   ] 확대   Space + 드래그: 화면 이동.  저장은 모두 파일 메뉴(내보내기… ⌘E, 설정… ⌘,).\n정량값(Net) = 박스 안 원본(raw) 픽셀 intensity 합 − 배경.\n")
 
 
 class App(QtWidgets.QApplication):
@@ -7921,6 +8158,7 @@ class App(QtWidgets.QApplication):
         theme.apply(self)  # Apple HIG design system (desktop profile), see ui/theme.py
         self.window: Optional[MainWindow] = None
         self.pending: List[str] = []
+        self.extra_windows: List["MainWindow"] = []
 
     def event(self, e):
         if e.type() == QtCore.QEvent.FileOpen:
@@ -7962,6 +8200,8 @@ def main(argv=None):
     w = MainWindow()
     app.window = w
     w.show()
+    app.aboutToQuit.connect(lambda: [x._rec.close() for x in [w] + app.extra_windows])
+    app.extra_windows = w.offer_recovery()  # 1.6.2: work left by an unexpected quit
     for p in app.pending:
         w.open_path(p)
     args = [a for a in argv[1:] if not a.startswith("-psn")]
