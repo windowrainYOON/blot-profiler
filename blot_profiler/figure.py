@@ -37,6 +37,7 @@ FIGURE_DEFAULTS = {
     "lo_pct": 0.5,  # display contrast: percentile shown as white
     "hi_pct": 99.8,  # percentile shown as black
     "gamma": 1.0,
+    "own_off": False,  # this image's own blot(s) left out (its lanes still place the others)
     "brightness": {},  # 1.5.7: per blot ("__own__" or another image's id): "raw" (default) or "auto"
     "per_panel": True,  # contrast per panel (else one for the whole image)
     "use_corrected": False,  # show the background-corrected image
@@ -225,7 +226,7 @@ def layout_panels(a: core.Analysis, s: dict, shape, sources: Optional[dict] = No
         if x1 - x0 < 4 or y1 - y0 < 4:
             x0, y0, x1, y1 = default_gel_crop(a, shape)
         own_at = next((i for i, p in enumerate(s.get("panels", [])) if not p.get("doc")), -1)
-        out = [({"row": GEL_ROW, "label": s.get("gel_label", ""), "show": True, "at": own_at}, -1, y0, y1)]
+        out = [] if s.get("own_off") else [({"row": GEL_ROW, "label": s.get("gel_label", ""), "show": True, "at": own_at}, -1, y0, y1)]
         out += _foreign_gels(s, sources)
         out.sort(key=lambda it: it[0]["at"])  # 1.4.8: the images in the order of their panels (draggable)
         return out, x0, x1
@@ -275,7 +276,7 @@ def _foreign_full_names(s: dict, did: str, sa: core.Analysis):
 
 def _full_blot_names(a: core.Analysis, s: dict):
     """Full blot of a Western: (panel settings, y) of each shown protein, to label its height."""
-    if a.ladder_row:  # a DNA gel: rows are band positions, not proteins
+    if a.ladder_row or s.get("own_off"):  # a DNA gel: rows are band positions, not proteins
         return []
     names = {r.name: i for i, r in enumerate(a.rows)}
     out = []
@@ -319,7 +320,7 @@ def panel_rows(a: core.Analysis, s: dict, height: int, sources: Optional[dict] =
                 out.append((p, ri, y0, y1))
             continue
         ri = names.get(p["row"])
-        if ri is None or not p.get("show", True):
+        if ri is None or not p.get("show", True) or s.get("own_off"):
             continue
         ext = _row_extent(a, ri)
         if ext is None:
@@ -581,7 +582,8 @@ def stack_sequence(s: dict, rows: List[str], numbers: Optional[List[dict]] = Non
         p = str(n.get("pos") or "bottom")
         return p if p in ("top", "bottom") or p.split(":", 1)[-1] in shown else "bottom"
 
-    T = lambda p: [("tier", ti) for ti, t in enumerate(tiers) if tpos(t) == p]  # noqa: E731
+    # a tier taken out of the figure ("off": the lane names) is not in the stack
+    T = lambda p: [("tier", ti) for ti, t in enumerate(tiers) if tpos(t) == p and not t.get("off")]  # noqa: E731
     N = lambda p: [("num", (i, n)) for i, n in numbers if npos(n) == p]  # noqa: E731
     seq = T("top") + N("top")
     for r in rows:
@@ -743,7 +745,7 @@ def render(fig, signal: np.ndarray, a: core.Analysis, s: dict, marker: Optional[
     for i, n in enumerate(numbers):
         left_items.append(_text_w(n["label"], fsize(f"numlabel:{i}", "number")))
     for ti, t in enumerate(tiers):
-        if t.get("condition"):
+        if t.get("condition") and not t.get("off"):
             w_ = _text_w(str(t["condition"]).replace("|", "\n"), fsize(f"cond:{ti}", "cond"))
             (left_items if t.get("cond_side", "left") == "left" else right_items).append(w_)
     label_w = (max(left_items) + 0.1) if left_items else 0.04

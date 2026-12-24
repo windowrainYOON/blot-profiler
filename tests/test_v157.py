@@ -120,7 +120,7 @@ def test_inspector_follows_selection_and_object_box(tmp_path):
     assert ed.props_tabs.currentIndex() == 1
     # 그림 안의 것 sits in its own box under the inspector, with [+] for new things
     assert ed.obj_list.window() is ed.obj_box.window() and ed.obj_box.isAncestorOf(ed.obj_list)
-    assert [a.text() for a in ed.add_menu.actions()][1:] == [t for _, t in ed.ADD_ROWS]
+    assert [a.text() for a in ed.add_menu.actions() if a is not ed.add_lanes_back][1:] == [t for _, t in ed.ADD_ROWS]
     n = len(ed.s["tiers"])
     ed.add_from_list("lanes")
     assert len(ed.s["tiers"]) == n + 1
