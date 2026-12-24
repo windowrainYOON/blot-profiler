@@ -3024,7 +3024,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self._take_row(self.auto_tilt)
         self.auto_tilt.setText("")
         theme.switch(self.auto_tilt)
-        f.addRow(self._row_title(_t("기울기 자동 보정"), _t("블롯과 마커를 같은 각도로 통째로 돌립니다")), self.auto_tilt)
+        f.addRow(self._switch_row(_t("기울기 자동 보정"), _t("블롯과 마커를 같은 각도로 통째로 돌립니다"), self.auto_tilt))
         hb = QtWidgets.QHBoxLayout()
         self.angle_main = _spin(-45.0, 45.0, 0.0, 0.1, 1, "°")
         self.angle_main.setProperty("hig_plain", True)  # a small value field, as in the mockup
@@ -3045,7 +3045,7 @@ class MainWindow(QtWidgets.QMainWindow):
         # 1.4.2: a red protein line drawn by hand turns the blot (and marker) until the line is level
         self.level_pline = controls.switch("", True)
         self.level_pline.setToolTip(_t("단백질 선을 새로 그으면 그 선의 기울기만큼 블롯(마커 포함)을 돌려 선이 수평이 되게 합니다.\n그어 둔 레인 선 · 단백질 선 · 밴드 박스도 같이 돌아갑니다. '회전 각도'에서 확인 · 되돌릴 수 있습니다"))
-        f.addRow(self._row_title(_t("단백질 선으로 수평 맞추기"), _t("선을 그으면 그 기울기만큼 블롯을 돌립니다")), self.level_pline)
+        f.addRow(self._switch_row(_t("단백질 선으로 수평 맞추기"), _t("선을 그으면 그 기울기만큼 블롯을 돌립니다"), self.level_pline))
         lay.addWidget(g)
 
         g, f = controls.card()
@@ -3172,6 +3172,19 @@ class MainWindow(QtWidgets.QMainWindow):
         theme.hint(d)
         v.addWidget(d)
         w.setMinimumHeight(52)  # title + two lines of description; a form row would squeeze them together
+        return w
+
+    def _switch_row(self, title, desc, switch):
+        """1.6.3: a whole-width card row, title + description left and the switch right.
+
+        As a form label the wrapped description set the label column's width (in English most
+        of the card), which left the other rows' sliders, switches and fields cut off."""
+        w = QtWidgets.QWidget()
+        h = QtWidgets.QHBoxLayout(w)
+        h.setContentsMargins(0, 0, 0, 0)
+        h.setSpacing(12)
+        h.addWidget(self._row_title(title, desc), 1)
+        h.addWidget(switch, 0)
         return w
 
     def update_coach(self):
