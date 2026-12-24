@@ -56,7 +56,7 @@ def test_fill_patterns_and_new_tier_prefilled():
 
 
 def test_figure_drag_group_type_and_move_tier(tmp_path):
-    from PySide6 import QtCore
+    from PySide6 import QtCore, QtWidgets
     from PySide6.QtTest import QTest
 
     w = _window(tmp_path)
@@ -81,6 +81,7 @@ def test_figure_drag_group_type_and_move_tier(tmp_path):
     ed.make_group(pv.selected["ti"], pv.selected["lanes"])
     QTest.keyClicks(pv.editor, "Drug")
     QTest.keyClick(pv.editor, QtCore.Qt.Key_Return)
+    QtWidgets.QApplication.processEvents()  # the commit is queued (1.6.2)
     groups = [t for t in ed.s["tiers"] if t["kind"] == "groups"]
     assert groups and groups[0]["groups"][0]["text"] == "Drug"
     n = len(ed.s["tiers"])

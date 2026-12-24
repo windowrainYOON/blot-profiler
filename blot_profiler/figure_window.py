@@ -1634,7 +1634,9 @@ class FigureEditor(QtWidgets.QWidget):
         self.preview.contextRequested.connect(self.on_context_menu)
         self.preview.filesDropped.connect(self.on_files_dropped)
         self.preview.objectSelected.connect(lambda sel: self.on_object_selected(sel or None))
-        self.preview.textCommitted.connect(self.on_text_committed)
+        # queued: the big re-render runs after the inline editor has closed, not inside its key press
+        # (1.6.2: a crash in Qt's macOS repaint right after renaming a lane)
+        self.preview.textCommitted.connect(self.on_text_committed, Qt.QueuedConnection)
         self.preview.textResized.connect(self.on_text_resized)
         self.preview.textRotated.connect(lambda key, a: self.apply_style({"kind": "text", "key": key}, rot=a))
         self.preview.groupResized.connect(self.on_group_resized)
