@@ -1644,8 +1644,9 @@ class MarkerStepDialog(QtWidgets.QDialog):
         f.setBold(True)
         title.setFont(f)
         lay.addWidget(title)
-        steps = QtWidgets.QLabel(_t("한 장에 블롯이 여러 개 있으면 영역마다 따로 열립니다. 아무 영역도 안 그리면 지금처럼 이미지 전체를 씁니다. 빈 곳 끌기: 새 영역 · 안쪽 끌기: 옮기기 · 모서리: 크기 · Delete: 지우기"))
+        steps = QtWidgets.QLabel(_t("한 장에 블롯이 여러 개 있으면 영역마다 따로 열립니다. 아무 영역도 안 그리면 지금처럼 이미지 전체를 씁니다. <b>블롯 그림이나 마커 그림, 어느 쪽에서 끌어도</b> 같은 영역이 양쪽에 생깁니다 (마커 그림에서는 막 가장자리가 보여 고르기 쉽습니다). 빈 곳 끌기: 새 영역 · 안쪽 끌기: 옮기기 · 모서리: 크기 · Delete: 지우기"))
         steps.setWordWrap(True)
+        steps.setTextFormat(Qt.RichText)
         steps.setStyleSheet(f"color: {_tok('label-secondary')};")
         lay.addWidget(steps)
         # 1.5.6: turn the blot (and its marker) in quarter turns before drawing regions
@@ -1676,7 +1677,7 @@ class MarkerStepDialog(QtWidgets.QDialog):
         self.marker_thumb = RegionCanvas(_t("마커"), "#e65100", _t("마커 TIF를 여기로 끌어다 놓거나\n아래 '마커 이미지 추가하기'를 누르세요"))
         for lab in (self.blot_thumb, self.marker_thumb):
             lab.setMinimumSize(380, self.THUMB_H)
-            lab.changed.connect(self.refresh_regions)
+            lab.changed.connect(lambda lab=lab: self._sync_from(lab))
         for caption, lab in ((_t("블롯 · {0}").format(doc.name), self.blot_thumb), (_t("마커"), self.marker_thumb)):
             col = QtWidgets.QVBoxLayout()
             c = QtWidgets.QLabel(caption)
@@ -1747,16 +1748,35 @@ class MarkerStepDialog(QtWidgets.QDialog):
         self.refresh_regions()
         self.resize(1080, 760)
 
+    @staticmethod
+    def _scaled(src, dst, r) -> list:
+        """A region on canvas ``src`` → the same spot on canvas ``dst`` (pictures of different size)."""
+        sx = dst.img_size[0] / max(src.img_size[0], 1)
+        sy = dst.img_size[1] / max(src.img_size[1], 1)
+        return [r[0] * sx, r[1] * sy, r[2] * sx, r[3] * sy]
+
+    def _sync_from(self, src):
+        """1.6.2: with '같은 자리' on, a drag on the marker picture edits the blot regions too."""
+        b, m = self.blot_thumb, self.marker_thumb
+        if src is m and self.same_spot.isChecked() and m.pm is not None:
+            b.regions = [self._scaled(m, b, r) for r in m.regions]
+            b.sel = m.sel
+            b.update()
+        self.refresh_regions()
+
     def refresh_regions(self, *_):
         b, m = self.blot_thumb, self.marker_thumb
         same = self.same_spot.isChecked()
-        m.editable = not same and m.pm is not None
-        if same and m.pm is not None:
-            W, H = b.img_size
-            mw, mh = m.img_size
-            m.follow = [[r[0] * mw / W, r[1] * mh / H, r[2] * mw / W, r[3] * mh / H] for r in b.regions]
+        m.editable = m.pm is not None
+        m.follow = []
+        if same:
+            # the marker picture shows the blot regions themselves (editable, same names)
+            m.prefix = _t("블롯")
+            m.regions = [self._scaled(b, m, r) for r in b.regions] if m.pm is not None else []
+            if m.drag is None:
+                m.sel = b.sel if m.pm is not None else -1
         else:
-            m.follow = []
+            m.prefix = _t("마커")
         m.update()
         n = len(b.regions)
         self.region_info.setText(_t("블롯 영역 {0}개 → 이미지 {1}개로 엽니다").format(n, n) if n > 1 else
