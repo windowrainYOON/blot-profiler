@@ -32,6 +32,12 @@ def _window(tmp_path, n=4):
     return w, ed
 
 
+def _key(ed, text):
+    """The image key (I1 …) of a 그림에 넣을 블롯 check box, which shows the image's name only."""
+    m = ed.main
+    return next((m.doc_key(k) for k, d in enumerate(m.docs) if d.name == text), text)
+
+
 def _boxes(ed):
     """{image key (I1 …): check box} of the 그림에 넣을 블롯 list as it is shown now."""
     from PySide6 import QtCore, QtWidgets
@@ -45,7 +51,7 @@ def _boxes(ed):
         if wd is None:
             continue
         for cb in wd.findChildren(QtWidgets.QCheckBox):
-            out[cb.full_text().split(" · ")[0]] = cb
+            out[_key(ed, cb.full_text())] = cb
     return out
 
 
@@ -118,7 +124,7 @@ def test_protein_chips_follow_their_image(tmp_path):
             wd = ed.blot_lay.itemAt(i).widget()
             cbs = wd.findChildren(QtWidgets.QCheckBox)
             if cbs:
-                key = cbs[0].full_text().split(" · ")[0]
+                key = _key(ed, cbs[0].full_text())
                 continue
             out[key] = {b.text(): b.isChecked() for b in wd.findChildren(QtWidgets.QPushButton)}
         return out
@@ -147,7 +153,7 @@ def _owner(ed, button):
 
         cbs = wd.findChildren(QtWidgets.QCheckBox)
         if cbs:
-            key = cbs[0].full_text().split(" · ")[0]
+            key = _key(ed, cbs[0].full_text())
         elif button in wd.findChildren(QtWidgets.QPushButton):
             return key
     return None
@@ -230,7 +236,7 @@ def _named(w):
 
 
 def _checked(ed):
-    own = ed.sources().get("__own__", {}).get("tag")  # the figure's own image is not counted
+    own = ed.main.doc_key(ed.main.docs.index(ed.doc))  # the figure's own image is not counted
     return {k for k, b in _boxes(ed).items() if b.isChecked() and b.isEnabled() and k != own}
 
 

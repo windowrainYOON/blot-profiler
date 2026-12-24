@@ -2105,8 +2105,6 @@ class FigureEditor(QtWidgets.QWidget):
         objs = []
         full = s.get("layout") == "full"
         src = self.sources() if self.doc is not None else {}
-        own_tag = src.get("__own__", {}).get("tag", "")
-        multi = any(p.get("doc") for p in s.get("panels", []))
         by_row = {p["row"]: p for p in s.get("panels", [])}
         items = self.preview.stack_items() if self.preview.layout_ else []
         if not items:  # nothing drawn yet: the tiers in their order
@@ -2120,7 +2118,7 @@ class FigureEditor(QtWidgets.QWidget):
                 if t.get("kind") == "lanes":
                     name = _t("레인 이름") if t.get("auto") else _t("이름 층 · ") + (
                         (t.get("condition") or "").strip() or " ".join(x for x in figure.tier_texts(s, t)[:4] if x))
-                    objs.append((f"⋮⋮ {name}"[:40], own_tag if multi and t.get("auto") else "", {"kind": "tier", "ti": ident}))
+                    objs.append((f"⋮⋮ {name}"[:40], "", {"kind": "tier", "ti": ident}))
                     if (t.get("condition") or "").strip():
                         objs.append((f"      {t['condition'].strip().replace('|', ' ')}"[:40], _t("조건 글자"),
                                      {"kind": "text", "key": f"cond:{ident}", "child": True}))
@@ -2139,19 +2137,19 @@ class FigureEditor(QtWidgets.QWidget):
                 p = by_row.get(ident)
                 if ident.startswith(figure.GEL_ROW):
                     did = ident.split(":", 1)[1] if ":" in ident else ""
-                    tag = (src.get(did) or {}).get("tag", "") if did else own_tag
+                    tag = (src.get(did) or {}).get("tag", "") if did else ""
                     label = _t("블롯 (Full)") + (f" · {tag}" if tag else "")
                     objs.append((f"⋮⋮ {label}", "", {"kind": "panel", "row": ident}))
                     continue
                 if p is None:
                     continue
-                tag = (src.get(p["doc"]) or {}).get("tag", _t("닫힘")) if p.get("doc") else own_tag
-                objs.append((f"⋮⋮ {p.get('label') or p['row']}", tag if multi else "", {"kind": "panel", "row": ident}))
+                tag = (src.get(p["doc"]) or {}).get("tag", _t("닫힘")) if p.get("doc") else ""  # only another image's rows say whose
+                objs.append((f"⋮⋮ {p.get('label') or p['row']}", tag, {"kind": "panel", "row": ident}))
             elif kind == "num" and 0 <= ident < len(s.get("numbers", [])):
                 n = s["numbers"][ident]
                 objs.append((_t("⋮⋮ 정량 숫자 · {0}").format(n.get('label', '')), "", {"kind": "num", "idx": ident}))
         n_own = sum(1 for p in s.get("panels", []) if not p.get("doc"))
-        objs.append((_t("블롯 설정 · {0}").format(own_tag) + (" (Full)" if full else ""),
+        objs.append((_t("블롯 설정") + (" (Full)" if full else ""),
                      _t("패널 {0}").format(n_own) if not full else "", {"kind": "blot"}))
         if any(k.get("kda") not in (None, "") for k in s.get("kda", [])):
             objs.append((_t("   kDa 눈금"), "", {"kind": "text", "key": "kda:0"}))
@@ -2286,10 +2284,10 @@ class FigureEditor(QtWidgets.QWidget):
             mk = getattr(d, "marker", None)
             if mk is not None and d.figure is not None and int(d.figure.get("strip_x1", 0)) <= int(d.figure.get("strip_x0", 0)):
                 d.figure["strip_x0"], d.figure["strip_x1"] = figure.guess_ladder_x(mk, self.fig_analysis(d))  # its marker strip
-            out[self.doc_id(d)] = {"signal": sig, "rgb": d.rgb, "analysis": self.fig_analysis(d), "tag": m.doc_key(k), "name": d.name, "doc": d,
+            out[self.doc_id(d)] = {"signal": sig, "rgb": d.rgb, "analysis": self.fig_analysis(d), "tag": d.name, "name": d.name, "doc": d,
                                "figure": d.figure or {}, "marker": getattr(d, "marker", None)}
         if self.doc in m.docs:
-            out["__own__"] = {"tag": m.doc_key(m.docs.index(self.doc)), "name": self.doc.name, "uid": self.doc.uid}
+            out["__own__"] = {"tag": self.doc.name, "name": self.doc.name, "uid": self.doc.uid}
         return out
 
     def _foreign(self, did):
@@ -2319,7 +2317,7 @@ class FigureEditor(QtWidgets.QWidget):
             row = QtWidgets.QWidget()
             hl = QtWidgets.QHBoxLayout(row)
             hl.setContentsMargins(6, 2, 6, 0)
-            cb = ElideCheckBox(f"{m.doc_key(k)} · {d.name}")
+            cb = ElideCheckBox(d.name)
             cb.setChecked(on)
             cb.setEnabled(ready)
             hl.addWidget(cb, 1)
@@ -4030,7 +4028,7 @@ class FigureEditor(QtWidgets.QWidget):
             self._props_multi()
 
     def _props_multi(self):
-        """여러 블롯 card: lane matching, reference image, source tags, gap between images."""
+        """여러 블롯 card: lane matching, reference image (by its name), gap between images."""
         s = self.s
         src = self.sources()
         f = self._p_box(_t("여러 블롯 · 그림 전체"))
@@ -4039,7 +4037,6 @@ class FigureEditor(QtWidgets.QWidget):
         ref = QtWidgets.QLabel(src.get("__own__", {}).get("tag", ""))
         ref.setToolTip(_t("레인 이름 줄 · 그룹 막대 · 조건 글자 · kDa 눈금은 기준 이미지 것을 씁니다.\n기준을 바꾸려면 메인 창에서 그 이미지를 고른 뒤 Figure를 여세요."))
         f.addRow(_t("기준 이미지"), ref)
-        self._p_check(f, _t("출처 표시 (I1, I2…)"), s.get("show_src", True), lambda on: s.__setitem__("show_src", on))
         self._p_num(f, _t("이미지 사이 간격"), float(s.get("image_gap_pt", 6.0)), 0, 40, 1, 0, " pt",
                     lambda v: s.__setitem__("image_gap_pt", float(v)))
 
@@ -4050,7 +4047,7 @@ class FigureEditor(QtWidgets.QWidget):
         src = self.sources()
         sd = src.get(p["doc"])
         f = self._p_box(_t("{0}  ·  {1}").format(p.get('label'), sd['tag'] if sd else _t("(닫힌 이미지)")))
-        others = [(f"{m.doc_key(k)} · {d.name}", self.doc_id(d)) for k, d in enumerate(m.docs)
+        others = [(d.name, self.doc_id(d)) for k, d in enumerate(m.docs)
                   if d.raw is not None and d is not self.doc and self.fig_analysis(d).bands]
 
         def set_doc(did):
